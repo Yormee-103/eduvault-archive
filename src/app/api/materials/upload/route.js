@@ -33,6 +33,8 @@ const ALLOWED_IMAGE_TYPES = ['image/jpeg', 'image/png', 'image/webp']
 import { getDb } from '@/lib/mongodb';
 import { createQuarantineRecord, QUARANTINE_STATES } from '@/lib/publishing/quarantine';
 import { enqueueSideEffect } from '@/lib/backend/outbox';
+import { encryptMaterialBuffer, generateDek, sha256Hex } from '@/lib/security/contentEncryption';
+import { createMaterialKeyEnvelope, getCurrentKeyVersion, wrapDek } from '@/lib/security/keyEnvelope';
 
 export async function POST(request) {
   return withApiHardening(
@@ -115,12 +117,61 @@ export async function POST(request) {
           return NextResponse.json({ error: validationErr.message }, { status: 400 });
         }
 
-        // 7. Stream upload into quarantine and create scan record
-        const uploadedFile = await pinata.upload.public.file(file);
+        // 7. Encrypt the material bytes before they ever touch IPFS — an
+        // IPFS CID is globally retrievable, so only ciphertext may be
+        // pinned publicly. The data-encryption key (DEK) is generated per
+        // upload and stored, wrapped under a server-side KEK, in its own
+        // key-envelope record; it is never embedded in the pinned content.
+        const plaintextBuffer = Buffer.from(await file.arrayBuffer());
+        const contentHash = sha256Hex(plaintextBuffer);
+        const dek = generateDek();
+        const keyVersion = getCurrentKeyVersion();
+
+        // Fail fast if the key-encryption-key isn't configured — before
+        // spending a Pinata upload on content that could never be unwrapped.
+        try {
+          wrapDek(dek, keyVersion);
+        } catch (kekErr) {
+          auditLog({ event: 'upload_key_envelope_failed', route: 'materials/upload', method: 'POST', status: 500, reason: kekErr.message });
+          return NextResponse.json({ error: 'Failed to secure the decryption key for this upload. Please retry.' }, { status: 500 });
+        }
+
+        let encryptedContainer;
+        try {
+          ({ container: encryptedContainer } = encryptMaterialBuffer(plaintextBuffer, {
+            dek,
+            keyVersion,
+            contentHash,
+          }));
+        } catch (encryptErr) {
+          auditLog({ event: 'upload_encryption_failed', route: 'materials/upload', method: 'POST', status: 500, reason: encryptErr.message });
+          return NextResponse.json({ error: 'Failed to encrypt material for storage.' }, { status: 500 });
+        }
+
+        const encryptedFile = new File([encryptedContainer], `${file.name || 'material'}.enc`, {
+          type: 'application/octet-stream',
+        });
+
+        // 8. Stream upload into quarantine and create scan record
+        const uploadedFile = await pinata.upload.public.file(encryptedFile);
         const fileUrl = await pinata.gateways.public.convert(uploadedFile.cid);
+
+        try {
+          await createMaterialKeyEnvelope(await getDb(), {
+            cid: uploadedFile.cid,
+            contentHash,
+            dek,
+            keyVersion,
+          });
+        } catch (envelopeErr) {
+          auditLog({ event: 'upload_key_envelope_failed', route: 'materials/upload', method: 'POST', status: 500, reason: envelopeErr.message, contentHash: uploadedFile.cid });
+          return NextResponse.json({ error: 'Failed to secure the decryption key for this upload. Please retry.' }, { status: 500 });
+        }
 
         let imgUrl = null;
         if (image) {
+          // Thumbnails are public preview material, not paid content — they
+          // stay unencrypted so marketplace listings can render them.
           const fileThumb = await pinata.upload.public.file(image);
           imgUrl = await pinata.gateways.public.convert(fileThumb.cid);
         }

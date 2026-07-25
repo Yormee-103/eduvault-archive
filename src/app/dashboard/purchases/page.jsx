@@ -85,17 +85,28 @@ function PurchasedMaterialCard({ item }) {
     setDownloadError(null);
     setProgress({ percent: 0, speed: 0, eta: null });
     try {
-      const res = await fetch(`/api/materials/download/${item.materialId}`);
-      if (!res.ok) {
-        const body = await res.json().catch(() => ({}));
+      let response = await fetch(`/api/materials/download/${item.materialId}`);
+      if (!response.ok) {
+        const body = await response.json().catch(() => ({}));
         throw new Error(body.error || "Download failed");
       }
-      const { downloadUrl, title: originalTitle } = await res.json();
-      const title = originalTitle || "material";
 
-      const response = await fetch(downloadUrl);
-      if (!response.ok) {
-        throw new Error("Failed to connect to storage gateway");
+      // Encrypted materials are streamed back directly. Legacy materials
+      // (uploaded before content encryption) still get a one-time JSON
+      // redirect to their public gateway URL — fall back to that shape
+      // when the server responds with JSON instead of a file stream.
+      let title = "material";
+      if ((response.headers.get("Content-Type") || "").includes("application/json")) {
+        const { downloadUrl, fileName } = await response.json();
+        title = fileName || title;
+        response = await fetch(downloadUrl);
+        if (!response.ok) {
+          throw new Error("Failed to connect to storage gateway");
+        }
+      } else {
+        const disposition = response.headers.get("Content-Disposition") || "";
+        const match = /filename\*?=(?:UTF-8'')?"?([^";]+)"?/i.exec(disposition);
+        if (match) title = decodeURIComponent(match[1]);
       }
 
       const contentLength = response.headers.get("Content-Length");

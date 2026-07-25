@@ -7,8 +7,8 @@ import { getUserFromCookie } from "@/lib/api/auth";
 import { withApiHardening } from "@/lib/api/hardening";
 import { auditLog } from "@/lib/api/audit";
 import { verifyEntitlement } from "@/lib/entitlement";
-import { getIpfsUrl } from "@/lib/config/chain";
 import { normalizeBuyerAddress } from "@/lib/purchases/access";
+import { deliverMaterialContent } from "@/lib/security/materialDelivery";
 
 export async function GET(req, { params }) {
   return withApiHardening(
@@ -90,48 +90,20 @@ export async function GET(req, { params }) {
         );
       }
 
-      // ── 5. Resolve file reference ──────────────────────────────────────
-      const cid = material.ipfsCid ?? material.cid ?? material.fileHash ?? material.storageKey ?? material.fileUrl ?? "";
-      if (!cid) {
-        auditLog({
-          event: "deliver_no_file",
-          route: "material-deliver",
-          method: "GET",
-          status: 404,
-          actor: user.sub,
-          materialId: id,
-        });
-        return NextResponse.json({ error: "Material has no associated file" }, { status: 404 });
-      }
-
-      const fileUrl = getIpfsUrl(cid);
-
-      // ── 6. Log and return ─────────────────────────────────────────────
-      auditLog({
-        event: "deliver_granted",
-        route: "material-deliver",
-        method: "GET",
-        status: 200,
-        actor: user.sub,
-        walletAddress: userAddress,
+      // ── 5. Release content ───────────────────────────────────────────────
+      // Entitlement was verified above; deliverMaterialContent resolves the
+      // material's key envelope, unwraps its decryption key, verifies
+      // ciphertext integrity, and streams plaintext back (honoring Range
+      // requests).
+      return deliverMaterialContent({
+        db,
+        request: req,
+        material,
         materialId: id,
+        buyerAddress: userAddress,
+        accessSource,
+        route: "material-deliver",
       });
-
-      return NextResponse.json(
-        {
-          success: true,
-          downloadUrl: fileUrl,
-          fileName: material.fileName ?? material.title ?? id,
-          contentType: material.contentType ?? "application/octet-stream",
-          source: accessSource,
-        },
-        {
-          headers: {
-            "Cache-Control": "private, max-age=60",
-            "X-Access-Source": accessSource,
-          },
-        }
-      );
     }
   );
 }

@@ -7,8 +7,8 @@ import { getUserFromCookie } from "@/lib/api/auth";
 import { withApiHardening } from "@/lib/api/hardening";
 import { auditLog } from "@/lib/api/audit";
 import { verifyEntitlement } from "@/lib/entitlement";
-import { getIpfsUrl } from "@/lib/config/chain";
 import { normalizeBuyerAddress } from "@/lib/purchases/access";
+import { deliverMaterialContent } from "@/lib/security/materialDelivery";
 
 export async function GET(req, { params }) {
   return withApiHardening(
@@ -79,46 +79,21 @@ export async function GET(req, { params }) {
           );
         }
 
-        const cid = material.ipfsCid ?? material.cid ?? material.fileHash ?? material.storageKey ?? material.fileUrl ?? "";
-        if (!cid) {
-          auditLog({
-            event: "download_no_file",
-            route: "material-download",
-            method: "GET",
-            status: 404,
-            actor: user.sub,
-            materialId: id,
-          });
-          return NextResponse.json({ error: "Material has no associated file" }, { status: 404 });
-        }
-
-        const downloadUrl = getIpfsUrl(cid);
-
-        auditLog({
-          event: "download_granted",
-          route: "material-download",
-          method: "GET",
-          status: 200,
-          actor: user.sub,
-          walletAddress: userAddress,
+        // Entitlement is verified above; from here on we're releasing
+        // content. deliverMaterialContent resolves the material's key
+        // envelope, unwraps its decryption key, verifies ciphertext
+        // integrity, and streams plaintext back (honoring Range requests)
+        // — the wallet/entitlement check above is what "authorized" means
+        // for the purposes of this call.
+        return deliverMaterialContent({
+          db,
+          request: req,
+          material,
           materialId: id,
+          buyerAddress: userAddress,
+          accessSource,
+          route: "material-download",
         });
-
-        return NextResponse.json(
-          {
-            success: true,
-            downloadUrl,
-            fileName: material.fileName ?? material.title ?? id,
-            contentType: material.contentType ?? "application/octet-stream",
-            source: accessSource,
-          },
-          {
-            headers: {
-              "Cache-Control": "private, max-age=60",
-              "X-Access-Source": accessSource,
-            },
-          }
-        );
       } catch (err) {
         auditLog({ event: "download_error", route: "material-download", method: "GET", status: 500, reason: err?.message });
         return NextResponse.json({ error: "Internal server error" }, { status: 500 });
