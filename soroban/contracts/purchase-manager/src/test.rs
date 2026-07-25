@@ -12,6 +12,7 @@ use soroban_sdk::{vec, Bytes, Event, Symbol};
 #[derive(Clone)]
 enum MockRegistryKey {
     Material(BytesN<32>),
+    AssetPolicy(Address),
 }
 
 #[contract]
@@ -33,6 +34,82 @@ impl MockRegistry {
             .persistent()
             .get(&MockRegistryKey::Material(material_id))
             .ok_or(PurchaseError::MaterialNotFound)
+    }
+
+    /// Test convenience mirroring the real registry's `set_asset_allowed`
+    /// (#467): no auth requirement (tests already `mock_all_auths()`
+    /// broadly), and `version` auto-increments the same way.
+    pub fn set_asset_allowed(env: Env, asset: Address, kind: AssetKind, decimals: u32, enabled: bool) {
+        let key = MockRegistryKey::AssetPolicy(asset.clone());
+        let existing: Option<AssetInfo> = env.storage().persistent().get(&key);
+        let version = existing.map(|i| i.version).unwrap_or(0) + 1;
+        env.storage().persistent().set(
+            &key,
+            &AssetInfo {
+                kind,
+                enabled,
+                decimals,
+                version,
+            },
+        );
+    }
+
+    pub fn get_asset_info(env: Env, asset: Address) -> Option<AssetInfo> {
+        env.storage().persistent().get(&MockRegistryKey::AssetPolicy(asset))
+    }
+
+    pub fn is_asset_allowed(env: Env, asset: Address) -> bool {
+        Self::get_asset_info(env, asset).map(|i| i.enabled).unwrap_or(false)
+    }
+}
+
+/// A registry double that behaves adversarially for asset policy: it
+/// returns whatever `AssetInfo` was configured via `set_response`
+/// regardless of which asset was actually asked about, standing in for a
+/// misconfigured or malicious registry (#467/#468). `get_material` is
+/// delegated to an inner `MockRegistry`-shaped record so purchase() can
+/// still resolve a material normally while the asset-policy answer is
+/// hostile.
+#[contracttype]
+#[derive(Clone)]
+enum CounterfeitRegistryKey {
+    Material(BytesN<32>),
+    AssetResponse,
+}
+
+#[contract]
+struct CounterfeitRegistry;
+
+#[contractimpl]
+impl CounterfeitRegistry {
+    pub fn set_material(env: Env, material_id: BytesN<32>, material: MaterialRecord) {
+        env.storage()
+            .persistent()
+            .set(&CounterfeitRegistryKey::Material(material_id), &material);
+    }
+
+    pub fn get_material(
+        env: Env,
+        material_id: BytesN<32>,
+    ) -> Result<MaterialRecord, PurchaseError> {
+        env.storage()
+            .persistent()
+            .get(&CounterfeitRegistryKey::Material(material_id))
+            .ok_or(PurchaseError::MaterialNotFound)
+    }
+
+    /// Configures the (possibly malformed) response `get_asset_info` will
+    /// return for *any* asset queried.
+    pub fn set_asset_response(env: Env, info: AssetInfo) {
+        env.storage()
+            .persistent()
+            .set(&CounterfeitRegistryKey::AssetResponse, &info);
+    }
+
+    /// Deliberately ignores `_asset` — always returns whatever was
+    /// configured, however invalid.
+    pub fn get_asset_info(env: Env, _asset: Address) -> Option<AssetInfo> {
+        env.storage().persistent().get(&CounterfeitRegistryKey::AssetResponse)
     }
 }
 
@@ -186,7 +263,7 @@ fn setup_purchase(env: &Env) -> (Address, PurchaseManagerClient, Address, Addres
     registry_client.set_material(&material_id, &material);
 
     let (contract_id, client) = install_and_init_contract(env, &admin, &registry, &treasury, 500);
-    client.set_asset_allowed(&admin, &asset, &AssetKind::Token, &true);
+    registry_client.set_asset_allowed(&asset, &AssetKind::Token, &7u32, &true);
 
     let purchase_id = client.purchase(&buyer, &material_id, &asset, &1_000_000, &sample_transaction_id(env));
 
@@ -313,7 +390,7 @@ fn settlement_transitions_to_refunded_on_admin_refund() {
 
     env.mock_all_auths();
     let (contract_id, client) = install_and_init_contract(&env, &admin, &registry, &treasury, 500);
-    client.set_asset_allowed(&admin, &asset, &AssetKind::Token, &true);
+    registry_client.set_asset_allowed(&asset, &AssetKind::Token, &7u32, &true);
 
     let purchase_id = client.purchase(&buyer, &material_id, &asset, &1_000_000, &sample_transaction_id(&env));
 
@@ -371,7 +448,7 @@ fn withdraw_fails_when_settlement_not_pending() {
 
     env.mock_all_auths();
     let (_contract_id, client) = install_and_init_contract(&env, &admin, &registry, &treasury, 500);
-    client.set_asset_allowed(&admin, &asset, &AssetKind::Token, &true);
+    registry_client.set_asset_allowed(&asset, &AssetKind::Token, &7u32, &true);
 
     let purchase_id = client.purchase(&buyer, &material_id, &asset, &1_000_000, &sample_transaction_id(&env));
 
@@ -420,7 +497,7 @@ fn refund_fails_when_settlement_not_pending() {
 
     env.mock_all_auths();
     let (_contract_id, client) = install_and_init_contract(&env, &admin, &registry, &treasury, 500);
-    client.set_asset_allowed(&admin, &asset, &AssetKind::Token, &true);
+    registry_client.set_asset_allowed(&asset, &AssetKind::Token, &7u32, &true);
 
     let purchase_id = client.purchase(&buyer, &material_id, &asset, &1_000_000, &sample_transaction_id(&env));
 
@@ -468,7 +545,7 @@ fn is_escrow_releasable_checks_settlement() {
 
     env.mock_all_auths();
     let (_contract_id, client) = install_and_init_contract(&env, &admin, &registry, &treasury, 500);
-    client.set_asset_allowed(&admin, &asset, &AssetKind::Token, &true);
+    registry_client.set_asset_allowed(&asset, &AssetKind::Token, &7u32, &true);
 
     let purchase_id = client.purchase(&buyer, &material_id, &asset, &1_000_000, &sample_transaction_id(&env));
 
@@ -519,7 +596,7 @@ fn buyer_can_open_dispute_within_window() {
 
     env.mock_all_auths();
     let (_contract_id, client) = install_and_init_contract(&env, &admin, &registry, &treasury, 500);
-    client.set_asset_allowed(&admin, &asset, &AssetKind::Token, &true);
+    registry_client.set_asset_allowed(&asset, &AssetKind::Token, &7u32, &true);
 
     let purchase_id = client.purchase(&buyer, &material_id, &asset, &1_000_000, &sample_transaction_id(&env));
 
@@ -570,7 +647,7 @@ fn dispute_window_expires_after_threshold() {
 
     env.mock_all_auths();
     let (_contract_id, client) = install_and_init_contract(&env, &admin, &registry, &treasury, 500);
-    client.set_asset_allowed(&admin, &asset, &AssetKind::Token, &true);
+    registry_client.set_asset_allowed(&asset, &AssetKind::Token, &7u32, &true);
 
     let purchase_id = client.purchase(&buyer, &material_id, &asset, &1_000_000, &sample_transaction_id(&env));
 
@@ -642,7 +719,7 @@ fn dispute_cannot_be_opened_on_refunded_purchase() {
 
     env.mock_all_auths();
     let (_contract_id, client) = install_and_init_contract(&env, &admin, &registry, &treasury, 500);
-    client.set_asset_allowed(&admin, &asset, &AssetKind::Token, &true);
+    registry_client.set_asset_allowed(&asset, &AssetKind::Token, &7u32, &true);
 
     let purchase_id = client.purchase(&buyer, &material_id, &asset, &1_000_000, &sample_transaction_id(&env));
 
@@ -695,7 +772,7 @@ fn resolve_dispute_refund_buyer() {
 
     env.mock_all_auths();
     let (contract_id, client) = install_and_init_contract(&env, &admin, &registry, &treasury, 500);
-    client.set_asset_allowed(&admin, &asset, &AssetKind::Token, &true);
+    registry_client.set_asset_allowed(&asset, &AssetKind::Token, &7u32, &true);
 
     let purchase_id = client.purchase(&buyer, &material_id, &asset, &1_000_000, &sample_transaction_id(&env));
 
@@ -762,7 +839,7 @@ fn resolve_dispute_release_to_creator() {
 
     env.mock_all_auths();
     let (contract_id, client) = install_and_init_contract(&env, &admin, &registry, &treasury, 500);
-    client.set_asset_allowed(&admin, &asset, &AssetKind::Token, &true);
+    registry_client.set_asset_allowed(&asset, &AssetKind::Token, &7u32, &true);
 
     let purchase_id = client.purchase(&buyer, &material_id, &asset, &1_000_000, &sample_transaction_id(&env));
 
@@ -855,7 +932,7 @@ fn refund_purchase_via_purchase_buyer_mapping() {
 
     env.mock_all_auths();
     let (contract_id, client) = install_and_init_contract(&env, &admin, &registry, &treasury, 500);
-    client.set_asset_allowed(&admin, &asset, &AssetKind::Token, &true);
+    registry_client.set_asset_allowed(&asset, &AssetKind::Token, &7u32, &true);
 
     let purchase_id = client.purchase(&buyer, &material_id, &asset, &1_000_000, &sample_transaction_id(&env));
 
@@ -907,7 +984,7 @@ fn refund_purchase_to_buyer_works() {
 
     env.mock_all_auths();
     let (_contract_id, client) = install_and_init_contract(&env, &admin, &registry, &treasury, 500);
-    client.set_asset_allowed(&admin, &asset, &AssetKind::Token, &true);
+    registry_client.set_asset_allowed(&asset, &AssetKind::Token, &7u32, &true);
 
     let purchase_id = client.purchase(&buyer, &material_id, &asset, &1_000_000, &sample_transaction_id(&env));
 
@@ -975,7 +1052,7 @@ fn purchase_fails_for_invalid_items() {
     registry_client.set_material(&material_id, &material);
 
     let (_, client) = install_and_init_contract(&env, &admin, &registry, &treasury, 500);
-    client.set_asset_allowed(&admin, &asset, &AssetKind::Token, &true);
+    registry_client.set_asset_allowed(&asset, &AssetKind::Token, &7u32, &true);
 
     let invalid_material_id = bytes32(&env, 100);
 
@@ -1030,7 +1107,7 @@ fn escrow_record_queryable_after_purchase() {
 
     env.mock_all_auths();
     let (_contract_id, client) = install_and_init_contract(&env, &admin, &registry, &treasury, 500);
-    client.set_asset_allowed(&admin, &asset, &AssetKind::Token, &true);
+    registry_client.set_asset_allowed(&asset, &AssetKind::Token, &7u32, &true);
 
     let purchase_id = client.purchase(&buyer, &material_id, &asset, &1_000_000, &sample_transaction_id(&env));
     let escrow = client.get_escrow_record(&purchase_id).unwrap();
@@ -1078,7 +1155,7 @@ fn release_and_refund_are_mutually_exclusive() {
 
     env.mock_all_auths();
     let (_contract_id, client) = install_and_init_contract(&env, &admin, &registry, &treasury, 500);
-    client.set_asset_allowed(&admin, &asset, &AssetKind::Token, &true);
+    registry_client.set_asset_allowed(&asset, &AssetKind::Token, &7u32, &true);
 
     let purchase_id = client.purchase(&buyer, &material_id, &asset, &1_000_000, &sample_transaction_id(&env));
 
@@ -1139,7 +1216,7 @@ fn withdraw_payouts_succeeds_after_lock_period() {
 
     env.mock_all_auths();
     let (_contract_id, client) = install_and_init_contract(&env, &admin, &registry, &treasury, 500);
-    client.set_asset_allowed(&admin, &asset, &AssetKind::Token, &true);
+    registry_client.set_asset_allowed(&asset, &AssetKind::Token, &7u32, &true);
 
     let purchase_id = client.purchase(&buyer, &material_id, &asset, &1_000_000, &sample_transaction_id(&env));
 
@@ -1238,7 +1315,7 @@ fn purchase_refunded_event_emitted() {
 
     env.mock_all_auths();
     let (contract_id, client) = install_and_init_contract(&env, &admin, &registry, &treasury, 500);
-    client.set_asset_allowed(&admin, &asset, &AssetKind::Token, &true);
+    registry_client.set_asset_allowed(&asset, &AssetKind::Token, &7u32, &true);
 
     let purchase_id = client.purchase(&buyer, &material_id, &asset, &1_000_000, &sample_transaction_id(&env));
 
@@ -1255,39 +1332,38 @@ fn purchase_refunded_event_emitted() {
 // ============== Existing Tests (preserved for compatibility) ==============
 
 #[test]
-fn sets_asset_allowed() {
+fn is_asset_allowed_and_get_asset_info_proxy_the_registry() {
+    // Purchase-manager keeps no independent asset allowlist (#467) — its
+    // own `is_asset_allowed`/`get_asset_info` read-only entrypoints must
+    // always reflect exactly what the registry reports, since that's the
+    // single authoritative source `purchase()` itself enforces against.
     let env = Env::default();
     let admin = Address::generate(&env);
-    let registry = Address::generate(&env);
+    let registry = env.register(MockRegistry, ());
     let treasury = Address::generate(&env);
     let asset = Address::generate(&env);
 
     env.mock_all_auths();
 
-    let (contract_id, client) = install_and_init_contract(&env, &admin, &registry, &treasury, 500);
+    let (_contract_id, client) = install_and_init_contract(&env, &admin, &registry, &treasury, 500);
+    let registry_client = MockRegistryClient::new(&env, &registry);
 
     assert!(!client.is_asset_allowed(&asset));
+    assert!(client.get_asset_info(&asset).is_none());
 
-    client.set_asset_allowed(&admin, &asset, &AssetKind::Token, &true);
-    let asset_policy_events = env.events().all();
+    registry_client.set_asset_allowed(&asset, &AssetKind::Token, &7u32, &true);
 
     assert!(client.is_asset_allowed(&asset));
-
     let info = client.get_asset_info(&asset).unwrap();
     assert_eq!(info.kind, AssetKind::Token);
     assert!(info.enabled);
+    assert_eq!(info.decimals, 7);
+    assert_eq!(info.version, 1);
 
-    let events = asset_policy_events.events();
-    let last_event = &events[events.len() - 1];
-    assert_eq!(
-        last_event,
-        &AssetPolicyUpdatedEvent {
-            asset,
-            kind: AssetKind::Token,
-            enabled: true,
-        }
-        .to_xdr(&env, &contract_id)
-    );
+    // Disabling on the registry is immediately reflected — no separate
+    // purchase-manager-side state to fall out of sync.
+    registry_client.set_asset_allowed(&asset, &AssetKind::Token, &7u32, &false);
+    assert!(!client.is_asset_allowed(&asset));
 }
 
 #[test]
@@ -1326,7 +1402,7 @@ fn successful_purchase_creates_entitlement_and_distributes_multiple_payouts() {
     registry_client.set_material(&material_id, &material);
 
     let (_, client) = install_and_init_contract(&env, &admin, &registry, &treasury, 500);
-    client.set_asset_allowed(&admin, &asset, &AssetKind::Token, &true);
+    registry_client.set_asset_allowed(&asset, &AssetKind::Token, &7u32, &true);
 
     let purchase_id = client.purchase(&buyer, &material_id, &asset, &1_000_000, &sample_transaction_id(&env));
 
@@ -1480,50 +1556,9 @@ fn accept_admin_fails_for_non_pending_address() {
 #[test]
 fn set_creator_tier_requires_admin() {
     let env = Env::default();
-    env.mock_all_auths();
+    let (_contract_id, client, _buyer, creator, _asset, _material_id, _purchase_id) = setup_purchase(&env);
 
-    client.set_asset_allowed(&admin, &asset, &AssetKind::Token, &true);
-
-    let purchase_id = client.purchase(&buyer, &material_id, &asset, &1_000_000, &sample_transaction_id(&env));
-    let purchase_events = env.events().all();
-    assert_eq!(purchase_id, 0);
-    assert!(client.has_entitlement(&material_id, &buyer));
-    let entitlement = client.get_entitlement(&material_id, &buyer).unwrap();
-    assert_eq!(entitlement.purchase_id, purchase_id);
-    assert_eq!(entitlement.amount, 1_000_000);
-
-    assert_eq!(asset_client.transfer_count(), 2);
-    assert_eq!(
-        asset_client.transfer_at(&0),
-        MockTransfer {
-            from: buyer.clone(),
-            to: treasury.clone(),
-            amount: 50_000,
-        }
-    );
-    assert_eq!(
-        asset_client.transfer_at(&1),
-        MockTransfer {
-            from: buyer.clone(),
-            to: contract_id.clone(),
-            amount: 950_000,
-        }
-    );
-
-    let escrow = client.get_escrow_record(&purchase_id).unwrap();
-    assert_eq!(escrow.purchase_id, purchase_id);
-    assert_eq!(escrow.seller_net, 950_000);
-    assert!(!escrow.claimed);
-    assert_eq!(escrow.payout_shares.len(), 2);
-
-    assert_eq!(purchase_events.events().len(), 3);
-
-    let duplicate = client.try_purchase(&buyer, &material_id, &asset, &1_000_000, &sample_transaction_id(&env));
-    assert_eq!(duplicate, Err(Ok(PurchaseError::EntitlementAlreadyExists)));
-}
-
-#[test]
-fn withdraw_payouts_succeeds_after_lock_period() {
+    let non_admin = Address::generate(&env);
     let result = client.try_set_creator_tier(&non_admin, &creator, &CreatorTier::Tier1);
     assert_eq!(result, Err(Ok(PurchaseError::NotAuthorized)));
 }
@@ -1560,148 +1595,6 @@ fn creator_tier_can_be_reverted_to_default() {
 
     client.set_creator_tier(&admin, &creator, &CreatorTier::Default);
     assert_eq!(client.get_creator_tier(&creator), CreatorTier::Default);
-}
-
-#[test]
-fn default_creator_uses_platform_fee_bps() {
-    let env = Env::default();
-    env.mock_all_auths();
-
-    let admin = Address::generate(&env);
-    let registry = env.register(MockRegistry, ());
-    let treasury = Address::generate(&env);
-    let buyer = Address::generate(&env);
-    let creator = Address::generate(&env);
-    let asset = env.register(MockAsset, ());
-    let asset_client = MockAssetClient::new(&env, &asset);
-
-    let material_id = bytes32(&env, 8);
-    let material = MaterialRecord {
-        material_id: material_id.clone(),
-        creator: creator.clone(),
-        paused: false,
-        status: MaterialStatus::Active,
-        quotes: vec![
-            &env,
-            AssetQuote {
-                asset: asset.clone(),
-                amount: 1_000_000,
-            },
-        ],
-        payout_shares: vec![
-            &env,
-            PayoutShare {
-                recipient: creator.clone(),
-                share_bps: 10_000,
-            },
-        ],
-    };
-    let registry_client = MockRegistryClient::new(&env, &registry);
-    registry_client.set_material(&material_id, &material);
-
-    let (contract_id, client) = install_and_init_contract(&env, &admin, &registry, &treasury, 500);
-    client.set_asset_allowed(&admin, &asset, &AssetKind::Token, &true);
-
-    client.purchase(&buyer, &material_id, &asset, &1_000_000, &sample_transaction_id(&env));
-
-    env.ledger().set_sequence_number(36_000);
-
-    let purchase_id = 0;
-    client.withdraw_payouts(&creator, &purchase_id);
-
-    assert_eq!(asset_client.transfer_count(), 3);
-    assert_eq!(
-        asset_client.transfer_at(&1),
-        MockTransfer {
-            from: buyer.clone(),
-            to: contract_id.clone(),
-            amount: 950_000,
-        }
-    );
-    assert_eq!(
-        asset_client.transfer_at(&2),
-        MockTransfer {
-            from: contract_id.clone(),
-            to: creator.clone(),
-            amount: 950_000,
-        }
-    );
-
-    let escrow = client.get_escrow_record(&purchase_id).unwrap();
-    assert!(escrow.claimed);
-    let (_, client) = install_and_init_contract(&env, &admin, &registry, &treasury, 700);
-    client.set_asset_allowed(&admin, &asset, &AssetKind::Token, &true);
-
-    assert_eq!(client.get_creator_tier(&creator), CreatorTier::Default);
-
-    client.purchase(&buyer, &material_id, &asset, &1_000_000, &sample_transaction_id(&env));
-
-    // Default tier: uses the global platform_fee_bps (700 bps of 1_000_000 = 70_000)
-    assert_eq!(asset_client.transfer_at(&0).amount, 70_000);
-}
-
-// ============== Sequence / Boundary Tests ==============
-
-#[test]
-fn purchase_id_increments_sequentially() {
-fn tier1_creator_uses_250bps_fee() {
-    let env = Env::default();
-    let admin = Address::generate(&env);
-    let registry = env.register(MockRegistry, ());
-    let treasury = Address::generate(&env);
-    let buyer_a = Address::generate(&env);
-    let buyer_b = Address::generate(&env);
-    let creator = Address::generate(&env);
-    let asset = env.register(MockAsset, ());
-    let asset_client = MockAssetClient::new(&env, &asset);
-
-    let material_id = bytes32(&env, 1);
-    let material = MaterialRecord {
-        material_id: material_id.clone(),
-        creator: creator.clone(),
-        paused: false,
-        status: MaterialStatus::Active,
-        quotes: vec![
-            &env,
-            AssetQuote {
-                asset: asset.clone(),
-                amount: 100_000,
-            },
-        ],
-        payout_shares: vec![
-            &env,
-            PayoutShare {
-                recipient: creator.clone(),
-                share_bps: 10_000,
-            },
-        ],
-    };
-    let registry_client = MockRegistryClient::new(&env, &registry);
-    registry_client.set_material(&material_id, &material);
-
-    env.mock_all_auths();
-    let (_contract_id, client) = install_and_init_contract(&env, &admin, &registry, &treasury, 500);
-    client.set_asset_allowed(&admin, &asset, &AssetKind::Token, &true);
-
-    let pid1 = client.purchase(&buyer_a, &material_id, &asset, &100_000, &sample_transaction_id(&env));
-    let pid2 = client.purchase(&buyer_b, &material_id, &asset, &100_000, &sample_transaction_id(&env));
-
-    assert_eq!(pid1, 0);
-    assert_eq!(pid2, 1);
-
-    assert!(client.get_settlement(&pid1).is_some());
-    assert!(client.get_settlement(&pid2).is_some());
-    assert!(client.get_purchase_buyer(&pid1).is_some());
-    assert!(client.get_purchase_buyer(&pid2).is_some());
-}
-    client.set_creator_tier(&admin, &creator, &CreatorTier::Tier1);
-
-    assert_eq!(client.get_creator_tier(&creator), CreatorTier::Tier1);
-
-    client.purchase(&buyer, &material_id, &asset, &1_000_000, &sample_transaction_id(&env));
-
-    // Tier1 fee: 250 bps of 1_000_000 = 25_000
-    assert_eq!(asset_client.transfer_at(&0).amount, 25_000);
 }
 
 #[test]
@@ -1742,7 +1635,7 @@ fn tier2_creator_uses_150bps_fee() {
     registry_client.set_material(&material_id, &material);
 
     let (_, client) = install_and_init_contract(&env, &admin, &registry, &treasury, 500);
-    client.set_asset_allowed(&admin, &asset, &AssetKind::Token, &true);
+    registry_client.set_asset_allowed(&asset, &AssetKind::Token, &7u32, &true);
     client.set_creator_tier(&admin, &creator, &CreatorTier::Tier2);
 
     assert_eq!(client.get_creator_tier(&creator), CreatorTier::Tier2);
@@ -1790,7 +1683,7 @@ fn is_escrow_releasable_returns_false_before_lock_period() {
     registry_client.set_material(&material_id, &material);
 
     let (_, client) = install_and_init_contract(&env, &admin, &registry, &treasury, 500);
-    client.set_asset_allowed(&admin, &asset, &AssetKind::Token, &true);
+    registry_client.set_asset_allowed(&asset, &AssetKind::Token, &7u32, &true);
 
     assert_eq!(client.get_creator_tier(&creator), CreatorTier::Default);
     let purchase_id = client.purchase(&buyer, &material_id, &asset, &1_000_000, &sample_transaction_id(&env));
@@ -1835,7 +1728,7 @@ fn is_escrow_releasable_returns_true_after_lock_period() {
     registry_client.set_material(&material_id, &material);
 
     let (_, client) = install_and_init_contract(&env, &admin, &registry, &treasury, 500);
-    client.set_asset_allowed(&admin, &asset, &AssetKind::Token, &true);
+    registry_client.set_asset_allowed(&asset, &AssetKind::Token, &7u32, &true);
 
     let purchase_id = client.purchase(&buyer, &material_id, &asset, &1_000_000, &sample_transaction_id(&env));
 
@@ -1873,7 +1766,9 @@ fn assert_ttl_renewed_to_max(ttl: u32) {
 }
 
 /// Registers `material_id` in the mock registry with a single quote/payout
-/// pair, so `client.purchase` can succeed against it.
+/// pair, and approves `asset` on the registry's allowlist (#467), so
+/// `client.purchase` can succeed against it without every call site
+/// needing its own `registry_client.set_asset_allowed` boilerplate.
 fn seed_purchasable_material(
     env: &Env,
     registry: &Address,
@@ -1893,7 +1788,9 @@ fn seed_purchasable_material(
             PayoutShare { recipient: creator.clone(), share_bps: 10_000 },
         ],
     };
-    MockRegistryClient::new(env, registry).set_material(material_id, &material);
+    let registry_client = MockRegistryClient::new(env, registry);
+    registry_client.set_material(material_id, &material);
+    registry_client.set_asset_allowed(asset, &AssetKind::Token, &7u32, &true);
 }
 
 #[test]
@@ -1938,7 +1835,6 @@ fn entitlement_and_escrow_ttl_renew_on_read_after_partial_lapse() {
     seed_purchasable_material(&env, &registry, &material_id, &creator, &asset, 1_000_000);
 
     let (contract_id, client) = install_and_init_contract(&env, &admin, &registry, &treasury, 500);
-    client.set_asset_allowed(&admin, &asset, &AssetKind::Token, &true);
 
     let purchase_id =
         client.purchase(&buyer, &material_id, &asset, &1_000_000, &sample_transaction_id(&env));
@@ -1968,32 +1864,11 @@ fn entitlement_and_escrow_ttl_renew_on_read_after_partial_lapse() {
     assert_ttl_renewed_to_max(renewed_entitlement_ttl);
 }
 
-#[test]
-fn allowed_asset_ttl_renews_on_write() {
-    let env = Env::default();
-    env.mock_all_auths();
-    set_short_ttl_window(&env);
-
-    let admin = Address::generate(&env);
-    let registry = Address::generate(&env);
-    let treasury = Address::generate(&env);
-    let (contract_id, client) = install_and_init_contract(&env, &admin, &registry, &treasury, 500);
-
-    let asset = Address::generate(&env);
-    client.set_asset_allowed(&admin, &asset, &AssetKind::Token, &true);
-
-    let asset_key = DataKey::AllowedAsset(asset.clone());
-    let initial_ttl =
-        env.as_contract(&contract_id, || env.storage().persistent().get_ttl(&asset_key));
-    assert_ttl_renewed_to_max(initial_ttl);
-
-    env.ledger().with_mut(|li| li.sequence_number += 12_000);
-
-    client.set_asset_allowed(&admin, &asset, &AssetKind::Token, &true);
-    let renewed_ttl =
-        env.as_contract(&contract_id, || env.storage().persistent().get_ttl(&asset_key));
-    assert_ttl_renewed_to_max(renewed_ttl);
-}
+// allowed_asset_ttl_renews_on_write was removed along with this contract's
+// local asset-allowlist storage (#467) — the equivalent coverage now lives
+// on the registry side, the only place this data is stored:
+// material-registry's `allowed_asset_ttl_renews_on_write` and
+// `extend_asset_policy_ttl_is_cursor_based`.
 
 #[test]
 fn creator_tier_ttl_renews_on_write() {
@@ -2061,7 +1936,7 @@ fn extend_purchases_ttl_is_cursor_based_and_bounded() {
     let asset = env.register(MockAsset, ());
 
     let (contract_id, client) = install_and_init_contract(&env, &admin, &registry, &treasury, 500);
-    client.set_asset_allowed(&admin, &asset, &AssetKind::Token, &true);
+    MockRegistryClient::new(&env, &registry).set_asset_allowed(&asset, &AssetKind::Token, &7u32, &true);
 
     // 30 purchases: 5 more than MAX_MAINTENANCE_BATCH (25), proving the
     // sweep is bounded regardless of the caller's requested `limit`.
@@ -2107,34 +1982,10 @@ fn extend_purchases_ttl_is_cursor_based_and_bounded() {
     assert_ttl_renewed_to_max(renewed_entitlement_ttl);
 }
 
-#[test]
-fn extend_allowed_asset_ttl_is_cursor_based() {
-    let env = Env::default();
-    env.mock_all_auths();
-    set_short_ttl_window(&env);
-
-    let admin = Address::generate(&env);
-    let registry = Address::generate(&env);
-    let treasury = Address::generate(&env);
-    let (contract_id, client) = install_and_init_contract(&env, &admin, &registry, &treasury, 500);
-
-    let asset_a = Address::generate(&env);
-    let asset_b = Address::generate(&env);
-    client.set_asset_allowed(&admin, &asset_a, &AssetKind::Token, &true);
-    client.set_asset_allowed(&admin, &asset_b, &AssetKind::Token, &true);
-
-    env.ledger().with_mut(|li| li.sequence_number += 12_000);
-
-    let cursor = client.extend_allowed_asset_ttl(&0, &1);
-    assert_eq!(cursor, 1);
-    let final_cursor = client.extend_allowed_asset_ttl(&cursor, &1);
-    assert_eq!(final_cursor, 2);
-
-    let asset_a_key = DataKey::AllowedAsset(asset_a);
-    let renewed_ttl =
-        env.as_contract(&contract_id, || env.storage().persistent().get_ttl(&asset_a_key));
-    assert_ttl_renewed_to_max(renewed_ttl);
-}
+// extend_allowed_asset_ttl_is_cursor_based was removed for the same reason
+// as allowed_asset_ttl_renews_on_write above — see
+// material-registry::test::extend_asset_policy_ttl_is_cursor_based for the
+// equivalent coverage on the contract that now actually owns this storage.
 
 #[test]
 fn extend_creator_tier_ttl_is_cursor_based() {
@@ -2191,4 +2042,274 @@ fn extend_admin_role_ttl_is_cursor_based() {
     let renewed_ttl =
         env.as_contract(&contract_id, || env.storage().persistent().get_ttl(&admin_key));
     assert_ttl_renewed_to_max(renewed_ttl);
+}
+
+// ============== Asset Policy Tests (#467) ==============
+//
+// The registry is the single authoritative source of asset policy — these
+// tests prove purchase() actually enforces that (rather than trusting a
+// counterfeit/malicious registry response, or silently disagreeing with
+// what the registry reports) and that "the source of truth changed" never
+// retroactively corrupts a purchase that already completed under the old
+// policy.
+
+fn counterfeit_material(env: &Env, material_id: &BytesN<32>, creator: &Address, asset: &Address, amount: i128) -> MaterialRecord {
+    MaterialRecord {
+        material_id: material_id.clone(),
+        creator: creator.clone(),
+        paused: false,
+        status: MaterialStatus::Active,
+        quotes: vec![env, AssetQuote { asset: asset.clone(), amount }],
+        payout_shares: vec![env, PayoutShare { recipient: creator.clone(), share_bps: 10_000 }],
+    }
+}
+
+#[test]
+fn counterfeit_registry_rejects_out_of_range_decimals() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let admin = Address::generate(&env);
+    let registry = env.register(CounterfeitRegistry, ());
+    let treasury = Address::generate(&env);
+    let buyer = Address::generate(&env);
+    let creator = Address::generate(&env);
+    let asset = env.register(MockAsset, ());
+    let asset_client = MockAssetClient::new(&env, &asset);
+    let material_id = bytes32(&env, 1);
+
+    let registry_client = CounterfeitRegistryClient::new(&env, &registry);
+    registry_client.set_material(&material_id, &counterfeit_material(&env, &material_id, &creator, &asset, 1_000_000));
+    // A malicious/misconfigured registry claiming 19 decimals — one past
+    // MAX_ASSET_DECIMALS (18) — must never be trusted at face value.
+    registry_client.set_asset_response(&AssetInfo { kind: AssetKind::Token, enabled: true, decimals: 19, version: 1 });
+
+    let (_, client) = install_and_init_contract(&env, &admin, &registry, &treasury, 500);
+
+    let result = client.try_purchase(&buyer, &material_id, &asset, &1_000_000, &sample_transaction_id(&env));
+    assert_eq!(result, Err(Ok(PurchaseError::InvalidAssetPolicy)));
+    assert_eq!(asset_client.transfer_count(), 0);
+    assert!(!client.has_entitlement(&material_id, &buyer));
+}
+
+#[test]
+fn counterfeit_registry_disabled_asset_rejected() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let admin = Address::generate(&env);
+    let registry = env.register(CounterfeitRegistry, ());
+    let treasury = Address::generate(&env);
+    let buyer = Address::generate(&env);
+    let creator = Address::generate(&env);
+    let asset = env.register(MockAsset, ());
+    let asset_client = MockAssetClient::new(&env, &asset);
+    let material_id = bytes32(&env, 1);
+
+    let registry_client = CounterfeitRegistryClient::new(&env, &registry);
+    registry_client.set_material(&material_id, &counterfeit_material(&env, &material_id, &creator, &asset, 1_000_000));
+    registry_client.set_asset_response(&AssetInfo { kind: AssetKind::Token, enabled: false, decimals: 7, version: 1 });
+
+    let (_, client) = install_and_init_contract(&env, &admin, &registry, &treasury, 500);
+
+    let result = client.try_purchase(&buyer, &material_id, &asset, &1_000_000, &sample_transaction_id(&env));
+    assert_eq!(result, Err(Ok(PurchaseError::AssetNotAllowed)));
+    assert_eq!(asset_client.transfer_count(), 0);
+}
+
+#[test]
+fn unlisted_asset_rejected_when_registry_has_no_record() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let admin = Address::generate(&env);
+    let registry = env.register(MockRegistry, ());
+    let treasury = Address::generate(&env);
+    let buyer = Address::generate(&env);
+    let creator = Address::generate(&env);
+    let asset = env.register(MockAsset, ());
+    let material_id = bytes32(&env, 1);
+
+    // Material references an asset the registry was never told about at all.
+    let material = counterfeit_material(&env, &material_id, &creator, &asset, 1_000_000);
+    MockRegistryClient::new(&env, &registry).set_material(&material_id, &material);
+
+    let (_, client) = install_and_init_contract(&env, &admin, &registry, &treasury, 500);
+
+    let result = client.try_purchase(&buyer, &material_id, &asset, &1_000_000, &sample_transaction_id(&env));
+    assert_eq!(result, Err(Ok(PurchaseError::AssetNotAllowed)));
+}
+
+#[test]
+fn disabling_asset_blocks_new_purchases_but_not_existing_escrow_withdrawal() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let admin = Address::generate(&env);
+    let registry = env.register(MockRegistry, ());
+    let treasury = Address::generate(&env);
+    let buyer_a = Address::generate(&env);
+    let buyer_b = Address::generate(&env);
+    let creator = Address::generate(&env);
+    let asset = env.register(MockAsset, ());
+    let material_id = bytes32(&env, 1);
+
+    seed_purchasable_material(&env, &registry, &material_id, &creator, &asset, 1_000_000);
+
+    let (_, client) = install_and_init_contract(&env, &admin, &registry, &treasury, 500);
+
+    // Buyer A completes a purchase while the asset is still enabled.
+    let purchase_id = client.purchase(&buyer_a, &material_id, &asset, &1_000_000, &sample_transaction_id(&env));
+
+    // Now disable the asset on the registry — the only place this policy lives.
+    let registry_client = MockRegistryClient::new(&env, &registry);
+    registry_client.set_asset_allowed(&asset, &AssetKind::Token, &7u32, &false);
+
+    // A *new* purchase for the same (now-disabled) asset must fail.
+    let result = client.try_purchase(&buyer_b, &material_id, &asset, &1_000_000, &sample_transaction_id(&env));
+    assert_eq!(result, Err(Ok(PurchaseError::AssetNotAllowed)));
+
+    // But funds already escrowed under buyer A's purchase are unaffected —
+    // withdrawal doesn't re-check the (now-disabled) asset allowlist at all.
+    env.ledger().with_mut(|li| li.sequence_number += 36_000);
+    client.withdraw_payouts(&creator, &purchase_id);
+
+    let escrow = client.get_escrow_record(&purchase_id).unwrap();
+    assert!(escrow.claimed);
+}
+
+#[test]
+fn asset_policy_changes_do_not_retroactively_alter_a_completed_purchase() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let admin = Address::generate(&env);
+    let registry = env.register(MockRegistry, ());
+    let treasury = Address::generate(&env);
+    let buyer = Address::generate(&env);
+    let creator = Address::generate(&env);
+    let asset = env.register(MockAsset, ());
+    let material_id = bytes32(&env, 1);
+
+    seed_purchasable_material(&env, &registry, &material_id, &creator, &asset, 1_000_000);
+
+    let (_, client) = install_and_init_contract(&env, &admin, &registry, &treasury, 500);
+    let purchase_id = client.purchase(&buyer, &material_id, &asset, &1_000_000, &sample_transaction_id(&env));
+
+    let entitlement = client.get_entitlement(&material_id, &buyer).unwrap();
+    let escrow = client.get_escrow_record(&purchase_id).unwrap();
+    assert_eq!(entitlement.asset_decimals, 7);
+    assert_eq!(entitlement.asset_policy_version, 1);
+    assert_eq!(escrow.asset_decimals, 7);
+    assert_eq!(escrow.asset_policy_version, 1);
+
+    // The registry later changes this asset's policy (decimals correction,
+    // version bump) — the historical record must stay exactly as it was
+    // snapshotted at purchase time.
+    let registry_client = MockRegistryClient::new(&env, &registry);
+    registry_client.set_asset_allowed(&asset, &AssetKind::Token, &18u32, &true);
+    registry_client.set_asset_allowed(&asset, &AssetKind::Token, &18u32, &false);
+
+    let entitlement_after = client.get_entitlement(&material_id, &buyer).unwrap();
+    let escrow_after = client.get_escrow_record(&purchase_id).unwrap();
+    assert_eq!(entitlement_after.asset_decimals, 7);
+    assert_eq!(entitlement_after.asset_policy_version, 1);
+    assert_eq!(escrow_after.asset_decimals, 7);
+    assert_eq!(escrow_after.asset_policy_version, 1);
+
+    // Registry's live policy has of course moved on.
+    let live_policy = client.get_asset_info(&asset).unwrap();
+    assert_eq!(live_policy.decimals, 18);
+    assert_eq!(live_policy.version, 3);
+    assert!(!live_policy.enabled);
+}
+
+#[test]
+fn large_amount_purchase_preserves_fee_and_net_precision() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let admin = Address::generate(&env);
+    let registry = env.register(MockRegistry, ());
+    let treasury = Address::generate(&env);
+    let buyer = Address::generate(&env);
+    let creator = Address::generate(&env);
+    let asset = env.register(MockAsset, ());
+    let material_id = bytes32(&env, 1);
+
+    // Representative of a high-decimal creator token (18 decimals) selling
+    // for a large whole-unit price: 1,000,000 * 10^18 minor units.
+    let amount: i128 = 1_000_000_000_000_000_000_000_000i128;
+    seed_purchasable_material(&env, &registry, &material_id, &creator, &asset, amount);
+    MockRegistryClient::new(&env, &registry).set_asset_allowed(&asset, &AssetKind::CreatorToken, &18u32, &true);
+
+    let (_, client) = install_and_init_contract(&env, &admin, &registry, &treasury, 500);
+    let purchase_id = client.purchase(&buyer, &material_id, &asset, &amount, &sample_transaction_id(&env));
+
+    let escrow = client.get_escrow_record(&purchase_id).unwrap();
+    // No dust may be created or destroyed by the fee split, regardless of scale.
+    assert_eq!(escrow.platform_fee + escrow.seller_net, amount);
+    assert_eq!(escrow.total_amount, amount);
+}
+
+#[test]
+#[should_panic]
+fn purchase_amount_overflow_fails_loudly_rather_than_wrapping() {
+    // i128::MAX * a non-zero fee_bps cannot fit in i128 — this must trap
+    // (overflow-checked arithmetic) rather than silently wrap to a
+    // corrupted, smaller value. A loud failure here is the correct,
+    // fail-closed outcome for an amount this contract was never meant to
+    // represent meaningfully in the first place.
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let admin = Address::generate(&env);
+    let registry = env.register(MockRegistry, ());
+    let treasury = Address::generate(&env);
+    let buyer = Address::generate(&env);
+    let creator = Address::generate(&env);
+    let asset = env.register(MockAsset, ());
+    let material_id = bytes32(&env, 1);
+
+    let amount = i128::MAX;
+    seed_purchasable_material(&env, &registry, &material_id, &creator, &asset, amount);
+
+    let (_, client) = install_and_init_contract(&env, &admin, &registry, &treasury, 500);
+    client.purchase(&buyer, &material_id, &asset, &amount, &sample_transaction_id(&env));
+}
+
+#[test]
+fn rounding_never_creates_or_destroys_value_across_fee_tiers() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let admin = Address::generate(&env);
+    let registry = env.register(MockRegistry, ());
+    let treasury = Address::generate(&env);
+    let creator = Address::generate(&env);
+    let asset = env.register(MockAsset, ());
+
+    let (_, client) = install_and_init_contract(&env, &admin, &registry, &treasury, 500);
+    client.set_creator_tier(&admin, &creator, &CreatorTier::Tier1); // 250 bps
+
+    // Amounts deliberately chosen to not divide evenly by common fee_bps
+    // values, so truncating integer division actually gets exercised.
+    let odd_amounts: [i128; 5] = [1, 3, 7, 999_999, 1_234_567];
+
+    for (i, amount) in odd_amounts.iter().enumerate() {
+        let material_id = bytes32(&env, 100 + i as u8);
+        seed_purchasable_material(&env, &registry, &material_id, &creator, &asset, *amount);
+        let buyer = Address::generate(&env);
+
+        let purchase_id = client.purchase(&buyer, &material_id, &asset, amount, &sample_transaction_id(&env));
+        let escrow = client.get_escrow_record(&purchase_id).unwrap();
+
+        assert_eq!(
+            escrow.platform_fee + escrow.seller_net,
+            *amount,
+            "fee + net must reconstruct the original amount exactly for amount {amount}"
+        );
+        assert!(escrow.platform_fee >= 0);
+        assert!(escrow.seller_net >= 0);
+    }
 }

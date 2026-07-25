@@ -12,6 +12,12 @@ const MAX_PLATFORM_FEE_BPS: u32 = 1_000;
 const MAX_PAYOUT_RECIPIENTS: u32 = 5;
 const ESCROW_LOCK_PERIOD_LEDGERS: u32 = 35_000;
 const DISPUTE_WINDOW_LEDGERS: u32 = 30_000;
+/// Sanity bound on asset `decimals` reported by the registry (#467/#468) —
+/// this contract never uses `decimals` in on-chain arithmetic (amounts
+/// stay raw `i128` minor units end to end), so this exists purely to
+/// reject an obviously-corrupt or malicious registry response outright.
+/// Matches material-registry's own `MAX_ASSET_DECIMALS`.
+const MAX_ASSET_DECIMALS: u32 = 18;
 
 /// TTL renewal policy (#464): whenever a tracked entry's remaining TTL drops
 /// below half of the network's configured maximum, extend it back out to
@@ -91,12 +97,18 @@ pub enum DisputeResolution {
     ReleaseToCreator = 2,
 }
 
-/// Allowlist record stored for each approved payment asset.
+/// Asset policy record as reported by the registry (#467) — field-for-field
+/// identical to material-registry's own `AllowedAssetInfo` so cross-contract
+/// XDR decoding lines up. Purchase-manager no longer keeps an independent
+/// copy of this data; the registry is the single authoritative source, so
+/// the two contracts can never disagree about whether an asset is enabled.
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AssetInfo {
     pub kind: AssetKind,
     pub enabled: bool,
+    pub decimals: u32,
+    pub version: u32,
 }
 
 /// Asset quote structure from registry
@@ -150,6 +162,14 @@ pub struct EntitlementRecord {
     pub asset: Address,
     pub amount: i128,
     pub granted_ledger: u32,
+    /// The asset's decimals *at the time of purchase* (#467) — snapshotted
+    /// rather than looked up live, so a later registry policy change (or
+    /// the asset being disabled entirely) can never alter how a historical
+    /// purchase displays.
+    pub asset_decimals: u32,
+    /// The registry asset-policy version this purchase was validated
+    /// against, for the same historical-retention reason.
+    pub asset_policy_version: u32,
 }
 
 /// Escrow record holding creator payout funds during the cooling-off period
@@ -165,6 +185,10 @@ pub struct EscrowRecord {
     pub payout_shares: Vec<PayoutShare>,
     pub purchase_ledger: u32,
     pub claimed: bool,
+    /// Asset decimals/policy version snapshotted at purchase time — see
+    /// `EntitlementRecord::asset_decimals`.
+    pub asset_decimals: u32,
+    pub asset_policy_version: u32,
 }
 
 /// Settlement record tracking the lifecycle state of a purchase.
@@ -200,13 +224,11 @@ enum DataKey {
     PlatformConfig,
     PurchaseNonce,
     PendingAdmin,
-    AllowedAsset(Address),
     Entitlement((BytesN<32>, Address)),
     Escrow(u64),
     Settlement(u64),
     Dispute(u64),
     PurchaseBuyer(u64),
-    PendingAdmin,
     CreatorTier(Address),
     /// Maintenance index (#464): sequential slot -> (purchase_id,
     /// material_id, buyer), populated at purchase time so
@@ -215,10 +237,6 @@ enum DataKey {
     PurchaseIndex(u64),
     /// Instance storage: total number of `PurchaseIndex` slots populated.
     PurchaseIndexCount,
-    /// Maintenance index (#464): sequential slot -> asset address.
-    AllowedAssetIndex(u64),
-    /// Instance storage: total number of `AllowedAssetIndex` slots populated.
-    AllowedAssetIndexCount,
     /// Maintenance index (#464): sequential slot -> creator address.
     CreatorTierIndex(u64),
     /// Instance storage: total number of `CreatorTierIndex` slots populated.
@@ -246,6 +264,10 @@ pub enum PurchaseError {
     InvalidQuoteAmount = 13,
     AssetNotAcceptedForMaterial = 14,
     EntitlementAlreadyExists = 15,
+    /// The registry returned an asset-policy record this contract can't
+    /// trust (e.g. `decimals` outside the sane range) — a misconfigured or
+    /// malicious registry must never be able to push a bad policy through.
+    InvalidAssetPolicy = 16,
 
     // Payout errors
     PayoutTransferFailed = 20,
@@ -314,15 +336,6 @@ pub struct PayoutDistributedEvent {
     pub transaction_id: Bytes,
 }
 
-/// Event: admin.asset_policy_updated
-#[contractevent(topics = ["admin", "asset_policy_updated"], data_format = "vec")]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct AssetPolicyUpdatedEvent {
-    #[topic]
-    pub asset: Address,
-    pub kind: AssetKind,
-    pub enabled: bool,
-}
 
 /// Event: admin.platform_config_updated
 #[contractevent(topics = ["admin", "platform_config_updated"], data_format = "vec")]
@@ -492,6 +505,11 @@ pub trait MaterialRegistryInterface {
         env: &Env,
         material_id: &BytesN<32>,
     ) -> Result<MaterialRecord, PurchaseError>;
+
+    /// Reads asset policy from the registry — the single authoritative
+    /// source (#467). Returns `None` when the registry has no record for
+    /// this asset (not on the allowlist at all).
+    fn get_asset_policy(&self, env: &Env, asset: &Address) -> Option<AssetInfo>;
 }
 
 /// Interface implementation using cross-contract call
@@ -508,6 +526,11 @@ impl MaterialRegistryInterface for Address {
             Vec::from_array(env, [material_id.into_val(env)]),
         );
         result.map_err(|_| PurchaseError::RegistryCallFailed)
+    }
+
+    fn get_asset_policy(&self, env: &Env, asset: &Address) -> Option<AssetInfo> {
+        let func = Symbol::new(env, "get_asset_info");
+        env.invoke_contract(self, &func, Vec::from_array(env, [asset.into_val(env)]))
     }
 }
 
@@ -576,7 +599,15 @@ impl PurchaseManager {
             return Err(PurchaseError::ContractPaused);
         }
 
-        if !is_asset_allowed(&env, &asset) {
+        // The registry is the single authoritative source of asset policy
+        // (#467) — purchase-manager keeps no independent allowlist, so
+        // there's exactly one place "is this asset enabled" can be
+        // answered, and the two contracts can never disagree. The
+        // response is still treated as untrusted cross-contract input
+        // (#468): a `decimals` value outside a sane range is rejected
+        // rather than accepted at face value.
+        let asset_policy = fetch_asset_policy(&env, &config.registry, &asset)?;
+        if !asset_policy.enabled {
             return Err(PurchaseError::AssetNotAllowed);
         }
 
@@ -649,6 +680,8 @@ impl PurchaseManager {
             payout_shares: material.payout_shares.clone(),
             purchase_ledger: current_ledger,
             claimed: false,
+            asset_decimals: asset_policy.decimals,
+            asset_policy_version: asset_policy.version,
         };
         set_escrow_record(&env, purchase_id, &escrow_record);
 
@@ -669,6 +702,8 @@ impl PurchaseManager {
             asset: asset.clone(),
             amount: gross,
             granted_ledger: current_ledger,
+            asset_decimals: asset_policy.decimals,
+            asset_policy_version: asset_policy.version,
         };
 
         set_entitlement(&env, &entitlement);
@@ -725,9 +760,15 @@ impl PurchaseManager {
         get_platform_config(&env).ok()
     }
 
-    /// Check if an asset is globally allowed for purchases
+    /// Check if an asset is globally allowed for purchases — proxies to
+    /// the registry, the single authoritative source of asset policy
+    /// (#467), so this can never disagree with what `purchase()` enforces.
     pub fn is_asset_allowed(env: Env, asset: Address) -> bool {
-        is_asset_allowed(&env, &asset)
+        get_platform_config(&env)
+            .ok()
+            .and_then(|config| config.registry.get_asset_policy(&env, &asset))
+            .map(|info| info.enabled)
+            .unwrap_or(false)
     }
 
     /// Withdraw escrowed creator payout funds after the lock period expires.
@@ -1289,37 +1330,11 @@ impl PurchaseManager {
     }
 
     // ============== Admin Functions ==============
-
-    /// Set whether an asset is allowed for purchases (admin only).
-    pub fn set_asset_allowed(
-        env: Env,
-        admin: Address,
-        asset: Address,
-        kind: AssetKind,
-        enabled: bool,
-    ) -> Result<(), PurchaseError> {
-        auth::require_admin(&env, &admin)?;
-
-        let asset_key = DataKey::AllowedAsset(asset.clone());
-        let is_new_asset = !env.storage().persistent().has(&asset_key);
-
-        let info = AssetInfo { kind, enabled };
-        env.storage().persistent().set(&asset_key, &info);
-        extend_persistent_ttl(&env, &asset_key);
-
-        if is_new_asset {
-            index_allowed_asset(&env, &asset);
-        }
-
-        AssetPolicyUpdatedEvent {
-            asset,
-            kind,
-            enabled,
-        }
-        .publish(&env);
-
-        Ok(())
-    }
+    //
+    // Asset policy (enable/disable, decimals, kind) is managed exclusively
+    // on the registry contract (#467) — there is deliberately no
+    // `set_asset_allowed` here anymore, so there is no second write path
+    // that could ever drift out of sync with what `purchase()` enforces.
 
     /// Update platform configuration (admin only)
     pub fn set_platform_config(
@@ -1361,14 +1376,11 @@ impl PurchaseManager {
         Ok(())
     }
 
-    /// Returns the full `AssetInfo` record for `asset`, if present.
+    /// Returns the full `AssetInfo` record for `asset`, if present —
+    /// proxies to the registry (#467).
     pub fn get_asset_info(env: Env, asset: Address) -> Option<AssetInfo> {
-        let key = DataKey::AllowedAsset(asset);
-        let info = env.storage().persistent().get(&key);
-        if info.is_some() {
-            extend_persistent_ttl(&env, &key);
-        }
-        info
+        let config = get_platform_config(&env).ok()?;
+        config.registry.get_asset_policy(&env, &asset)
     }
 
     /// Configure the price-oracle address (admin only).
@@ -1625,33 +1637,10 @@ impl PurchaseManager {
         end
     }
 
-    /// Bump the TTL of up to `limit` allowlisted assets, starting at
-    /// `cursor`. Same semantics as `extend_purchases_ttl`.
-    pub fn extend_allowed_asset_ttl(env: Env, cursor: u64, limit: u32) -> u64 {
-        let limit = (limit.min(MAX_MAINTENANCE_BATCH)) as u64;
-        let count: u64 = env
-            .storage()
-            .instance()
-            .get(&DataKey::AllowedAssetIndexCount)
-            .unwrap_or(0);
-        extend_instance_ttl(&env);
-
-        let end = cursor.saturating_add(limit).min(count);
-        let mut i = cursor;
-        while i < end {
-            let index_key = DataKey::AllowedAssetIndex(i);
-            if let Some(asset) = env.storage().persistent().get::<_, Address>(&index_key) {
-                extend_persistent_ttl(&env, &index_key);
-                let asset_key = DataKey::AllowedAsset(asset);
-                if env.storage().persistent().has(&asset_key) {
-                    extend_persistent_ttl(&env, &asset_key);
-                }
-            }
-            i += 1;
-        }
-
-        end
-    }
+    // extend_allowed_asset_ttl was removed with the rest of this
+    // contract's local asset-allowlist storage (#467) — asset policy TTL
+    // is now the registry's responsibility (`extend_asset_policy_ttl`
+    // there) since that's the only place the data lives.
 
     /// Bump the TTL of up to `limit` creator-tier assignments, starting at
     /// `cursor`. Same semantics as `extend_purchases_ttl`.
@@ -1733,23 +1722,6 @@ fn index_purchase(env: &Env, purchase_id: u64, material_id: &BytesN<32>, buyer: 
     extend_instance_ttl(env);
 }
 
-/// Appends `asset` to the allowlist maintenance index. Only called the
-/// first time an asset is added to the allowlist.
-fn index_allowed_asset(env: &Env, asset: &Address) {
-    let count: u64 = env
-        .storage()
-        .instance()
-        .get(&DataKey::AllowedAssetIndexCount)
-        .unwrap_or(0);
-    let index_key = DataKey::AllowedAssetIndex(count);
-    env.storage().persistent().set(&index_key, asset);
-    extend_persistent_ttl(env, &index_key);
-    env.storage()
-        .instance()
-        .set(&DataKey::AllowedAssetIndexCount, &(count + 1));
-    extend_instance_ttl(env);
-}
-
 /// Appends `creator` to the creator-tier maintenance index. Only called the
 /// first time a tier is assigned to that creator.
 fn index_creator_tier(env: &Env, creator: &Address) {
@@ -1798,13 +1770,18 @@ fn put_platform_config(env: &Env, config: &PlatformConfig) {
     extend_instance_ttl(env);
 }
 
-fn is_asset_allowed(env: &Env, asset: &Address) -> bool {
-    let key = DataKey::AllowedAsset(asset.clone());
-    let info: Option<AssetInfo> = env.storage().persistent().get(&key);
-    if info.is_some() {
-        extend_persistent_ttl(env, &key);
+/// Fetches asset policy from the registry — the single authoritative
+/// source (#467) — and validates the response defensively (#468) before
+/// trusting it for anything. Returns `AssetNotAllowed` when the registry
+/// has no record for this asset at all (never seen/never approved).
+fn fetch_asset_policy(env: &Env, registry: &Address, asset: &Address) -> Result<AssetInfo, PurchaseError> {
+    let policy = registry
+        .get_asset_policy(env, asset)
+        .ok_or(PurchaseError::AssetNotAllowed)?;
+    if policy.decimals > MAX_ASSET_DECIMALS {
+        return Err(PurchaseError::InvalidAssetPolicy);
     }
-    info.map(|info| info.enabled).unwrap_or(false)
+    Ok(policy)
 }
 
 fn find_quote(quotes: &Vec<AssetQuote>, asset: &Address) -> Option<AssetQuote> {
@@ -1988,15 +1965,6 @@ fn distribute_payout_shares_from_contract(
         return Err(PurchaseError::InvalidPayoutShares);
     }
 
-    Ok(())
-}
-
-/// Verify that `caller` is the current admin (used by functions that call
-/// `require_auth` before this check).
-fn verify_admin(env: &Env, caller: &Address) -> Result<(), PurchaseError> {
-    if !auth::has_admin_role(env, caller) {
-        return Err(PurchaseError::NotAuthorized);
-    }
     Ok(())
 }
 

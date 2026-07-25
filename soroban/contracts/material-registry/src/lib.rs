@@ -10,6 +10,11 @@ const BASIS_POINTS: u32 = 10_000;
 const MAX_METADATA_URI_LEN: u32 = 256;
 const MAX_QUOTES_PER_MATERIAL: u32 = 4;
 const MAX_PAYOUT_RECIPIENTS: u32 = 5;
+/// Upper bound on an asset's decimal precision (#467). 18 comfortably
+/// covers every asset class this platform expects to support (XLM/SAC
+/// tokens use 7, most EVM-style tokens use up to 18) while still rejecting
+/// an obviously-wrong value (e.g. a typo'd 4-digit number) outright.
+const MAX_ASSET_DECIMALS: u32 = 18;
 
 /// TTL renewal policy (#464): whenever a tracked entry's remaining TTL drops
 /// below half of the network's configured maximum, extend it back out to
@@ -49,12 +54,29 @@ pub enum AssetKind {
     CreatorToken = 2,
 }
 
-/// Metadata stored in the registry allowlist for each approved asset.
+/// Metadata stored in the registry allowlist for each approved asset. The
+/// registry is the single authoritative source of asset policy (#467) —
+/// purchase-manager reads this record via cross-contract call instead of
+/// keeping its own copy, so the two contracts can never disagree about
+/// whether an asset is enabled.
+///
+/// `decimals` is committed here purely as *display* metadata for
+/// off-chain API/UI conversion — on-chain amounts (`AssetQuote.amount`,
+/// escrow/entitlement `amount`) are always raw `i128` minor units and
+/// never scaled by `decimals` in contract arithmetic, so a wrong or
+/// malicious `decimals` value can never affect fund safety, only display.
+///
+/// `version` increments on every policy change for this asset (enable,
+/// disable, decimals correction, kind change) so callers — and off-chain
+/// caches — can detect a stale read without needing to compare full
+/// struct equality.
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AllowedAssetInfo {
     pub kind: AssetKind,
     pub enabled: bool,
+    pub decimals: u32,
+    pub version: u32,
 }
 
 #[contracttype]
@@ -157,6 +179,10 @@ pub enum RegistryError {
     NotAuthorized = 14,
     /// A quote asset is not in the registry's approved-asset allowlist.
     UnapprovedAsset = 15,
+    /// `decimals` outside the sane range (0..=18) — refused rather than
+    /// silently committing a policy record no off-chain consumer could
+    /// meaningfully display.
+    InvalidAssetDecimals = 16,
 }
 
 #[contractevent(topics = ["material", "registered"], data_format = "vec")]
@@ -215,6 +241,8 @@ pub struct AssetPolicyUpdatedEvent {
     pub asset: Address,
     pub kind: AssetKind,
     pub enabled: bool,
+    pub decimals: u32,
+    pub version: u32,
 }
 
 #[contract]
@@ -443,26 +471,46 @@ impl MaterialRegistry {
 
     // ============== Asset Allowlist (SAC / Multi-Asset Support) ==============
 
-    /// Add or update an asset in the registry's approved-asset allowlist.
-    ///
-    /// Only the upgrade-admin may call this. Assets must be approved before
-    /// creators can include them in material quotes. Supports XLM (Native),
+    /// Add or update an asset in the registry's approved-asset allowlist —
+    /// the single authoritative source of asset policy (#467). Only the
+    /// upgrade-admin may call this. Assets must be approved before creators
+    /// can include them in material quotes. Supports XLM (Native),
     /// USDC/other SAC-wrapped tokens (Token), and creator-specific tokens
     /// (CreatorToken).
+    ///
+    /// `decimals` is committed as display-only metadata (see
+    /// `AllowedAssetInfo`) and validated to a sane range so an obvious
+    /// misconfiguration is rejected outright rather than silently accepted.
+    /// `version` is auto-incremented on every call that changes this
+    /// asset's policy (starting at 1 for a new asset), so off-chain caches
+    /// and purchase-manager's own defensive validation (#468) can detect a
+    /// stale read.
     pub fn set_asset_allowed(
         env: Env,
         admin: Address,
         asset: Address,
         kind: AssetKind,
+        decimals: u32,
         enabled: bool,
     ) -> Result<(), RegistryError> {
         admin.require_auth();
         require_upgrade_admin(&env, &admin)?;
 
-        let asset_key = DataKey::AllowedAsset(asset.clone());
-        let is_new_asset = !env.storage().persistent().has(&asset_key);
+        if decimals > MAX_ASSET_DECIMALS {
+            return Err(RegistryError::InvalidAssetDecimals);
+        }
 
-        let info = AllowedAssetInfo { kind, enabled };
+        let asset_key = DataKey::AllowedAsset(asset.clone());
+        let existing = get_allowed_asset_info(&env, &asset);
+        let is_new_asset = existing.is_none();
+        let version = existing.map(|i| i.version).unwrap_or(0) + 1;
+
+        let info = AllowedAssetInfo {
+            kind,
+            enabled,
+            decimals,
+            version,
+        };
         env.storage().persistent().set(&asset_key, &info);
         extend_persistent_ttl(&env, &asset_key);
 
@@ -474,6 +522,8 @@ impl MaterialRegistry {
             asset,
             kind,
             enabled,
+            decimals,
+            version,
         }
         .publish(&env);
 

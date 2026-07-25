@@ -33,6 +33,13 @@ export const ACCEPTED_ASSET = process.env.NEXT_PUBLIC_ACCEPTED_ASSET ?? 'USDC';
 
 export const NATIVE_ASSET = 'XLM';
 
+// Stellar's native asset always has 7 decimal places at the protocol level —
+// this is fixed by the network, not asset policy, so unlike token/creator
+// token decimals (which are policy-governed and must be read from the
+// material-registry contract's `get_asset_info`, never hardcoded here) it is
+// safe to expose as a constant. See src/lib/stellar/assetPolicy.js.
+export const NATIVE_ASSET_DECIMALS = 7;
+
 export const IPFS_GATEWAY_URL =
   process.env.NEXT_PUBLIC_GATEWAY_URL || 'https://gateway.pinata.cloud';
 

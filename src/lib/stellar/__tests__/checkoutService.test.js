@@ -2,14 +2,16 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 vi.mock('@/lib/stellar/horizonClient', () => ({
   fetchFeeStats: vi.fn(),
+  loadAccount: vi.fn(),
 }));
 vi.mock('@/lib/logger', () => ({ default: { warn: vi.fn(), info: vi.fn(), error: vi.fn() } }));
 
-import { fetchFeeStats } from '@/lib/stellar/horizonClient';
+import { fetchFeeStats, loadAccount } from '@/lib/stellar/horizonClient';
 import {
   detectSurgePricing,
   calculateDynamicFee,
   verifyWalletAddressMatch,
+  validateCheckoutBalance,
 } from '../checkoutService';
 
 describe('detectSurgePricing', () => {
@@ -106,5 +108,58 @@ describe('verifyWalletAddressMatch', () => {
     const sessionState = { addressMismatchWarnings: 1 };
     verifyWalletAddressMatch({ sessionAddress: 'GADDR', payloadAddress: 'GADDR', sessionState });
     expect(sessionState.addressMismatchWarnings).toBe(0);
+  });
+});
+
+describe('validateCheckoutBalance', () => {
+  beforeEach(() => vi.clearAllMocks());
+
+  it('returns hasEnough=true when balance comfortably covers price + gas', async () => {
+    loadAccount.mockResolvedValue({ balances: [{ asset_type: 'native', balance: '100.0000000' }] });
+    const result = await validateCheckoutBalance({
+      walletAddress: 'GBUYER',
+      totalPrice: 10,
+      estimatedGas: 0.00001,
+    });
+    expect(result.hasEnough).toBe(true);
+    expect(result.balance).toBe(100);
+    expect(result.remainingBalance).toBeCloseTo(89.99999, 5);
+  });
+
+  it('returns hasEnough=false when balance is insufficient', async () => {
+    loadAccount.mockResolvedValue({ balances: [{ asset_type: 'native', balance: '5.0000000' }] });
+    const result = await validateCheckoutBalance({
+      walletAddress: 'GBUYER',
+      totalPrice: 10,
+      estimatedGas: 0.00001,
+    });
+    expect(result.hasEnough).toBe(false);
+    expect(result.remainingBalance).toBeLessThan(0);
+  });
+
+  it('resolves an exact boundary (balance === required) as hasEnough=true without float drift', async () => {
+    // 20.0000001 - (10.0000001 + 10) is exactly 0, but binary floats can't
+    // represent 0.0000001 exactly — this is the case parseFloat used to risk.
+    loadAccount.mockResolvedValue({ balances: [{ asset_type: 'native', balance: '20.0000001' }] });
+    const result = await validateCheckoutBalance({
+      walletAddress: 'GBUYER',
+      totalPrice: 10.0000001,
+      estimatedGas: 10,
+    });
+    expect(result.hasEnough).toBe(true);
+    expect(result.remainingBalance).toBe(0);
+  });
+
+  it('treats a missing native balance entry as zero', async () => {
+    loadAccount.mockResolvedValue({ balances: [{ asset_type: 'credit_alphanum4', balance: '500' }] });
+    const result = await validateCheckoutBalance({ walletAddress: 'GBUYER', totalPrice: 1, estimatedGas: 0 });
+    expect(result.hasEnough).toBe(false);
+    expect(result.balance).toBe(0);
+  });
+
+  it('fails closed (hasEnough=false) when the account lookup throws', async () => {
+    loadAccount.mockRejectedValue(new Error('404 account not found'));
+    const result = await validateCheckoutBalance({ walletAddress: 'GMISSING', totalPrice: 5, estimatedGas: 0.1 });
+    expect(result.hasEnough).toBe(false);
   });
 });

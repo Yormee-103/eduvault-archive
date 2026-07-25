@@ -141,6 +141,9 @@
                   "u32": 1
                 },
                 {
+                  "u32": 7
+                },
+                {
                   "bool": true
                 }
               ]
@@ -278,6 +281,14 @@
                 "map": [
                   {
                     "key": {
+                      "symbol": "decimals"
+                    },
+                    "val": {
+                      "u32": 7
+                    }
+                  },
+                  {
+                    "key": {
                       "symbol": "enabled"
                     },
                     "val": {
@@ -287,6 +298,14 @@
                   {
                     "key": {
                       "symbol": "kind"
+                    },
+                    "val": {
+                      "u32": 1
+                    }
+                  },
+                  {
+                    "key": {
+                      "symbol": "version"
                     },
                     "val": {
                       "u32": 1

@@ -1,5 +1,7 @@
 import { fetchFeeStats } from './horizonClient';
 import logger from '@/lib/logger';
+import { toMinorUnits, fromMinorUnits } from './assetPolicy';
+import { NATIVE_ASSET_DECIMALS } from '@/lib/config/chain';
 
 // Base fee stroops (100 stroops = 0.00001 XLM per operation is Stellar's minimum)
 const BASE_FEE_STROOPS = 100;
@@ -116,8 +118,24 @@ export function verifyWalletAddressMatch({ sessionAddress, payloadAddress, sessi
 }
 
 /**
+ * Converts a checkout amount (a plain JS number, as produced by upstream
+ * price/fee calculations) into native-asset minor units without floating
+ * point ever entering the comparison. `toFixed` normalizes any float noise
+ * down to the asset's actual precision *before* the string ever reaches
+ * `toMinorUnits`'s strict parser.
+ */
+function amountToMinorUnits(amount) {
+  const normalized = Number.isFinite(amount) ? amount : 0;
+  return BigInt(toMinorUnits(normalized.toFixed(NATIVE_ASSET_DECIMALS), NATIVE_ASSET_DECIMALS));
+}
+
+/**
  * Validate that a wallet has enough XLM to cover the total price and estimated gas fee.
- * 
+ *
+ * Balance comparisons are done in integer minor units (stroops) via BigInt —
+ * never `parseFloat` — so the pass/fail decision can't be skewed by
+ * floating-point rounding (#467).
+ *
  * @param {object} params
  * @param {string} params.walletAddress - Stellar G-address of the buyer
  * @param {number} params.totalPrice - Total price of the checkout items (in XLM)
@@ -129,21 +147,27 @@ export async function validateCheckoutBalance({ walletAddress, totalPrice, estim
     const { loadAccount } = await import('./horizonClient');
     const account = await loadAccount(walletAddress);
     const nativeBalanceObj = account.balances.find(b => b.asset_type === 'native');
-    const nativeBalance = nativeBalanceObj ? parseFloat(nativeBalanceObj.balance) : 0;
-    const required = totalPrice + estimatedGas;
-    
+
+    // Horizon already returns the native balance as an exact decimal string
+    // at 7dp — feed it straight into toMinorUnits rather than parseFloat.
+    const balanceMinor = nativeBalanceObj
+      ? BigInt(toMinorUnits(nativeBalanceObj.balance, NATIVE_ASSET_DECIMALS))
+      : 0n;
+    const requiredMinor = amountToMinorUnits(totalPrice) + amountToMinorUnits(estimatedGas);
+
     // In Stellar, the account minimum balance is 1 XLM. Let's subtract the required amount.
-    const remainingBalance = nativeBalance - required;
-    const hasEnough = remainingBalance >= 0;
+    const remainingMinor = balanceMinor - requiredMinor;
+    const hasEnough = remainingMinor >= 0n;
 
     return {
       hasEnough,
-      balance: nativeBalance,
-      required,
-      remainingBalance
+      balance: Number(fromMinorUnits(balanceMinor, NATIVE_ASSET_DECIMALS)),
+      required: Number(fromMinorUnits(requiredMinor, NATIVE_ASSET_DECIMALS)),
+      remainingBalance: Number(fromMinorUnits(remainingMinor, NATIVE_ASSET_DECIMALS)),
     };
   } catch (err) {
-    // If account not found (e.g., 404)
+    // If account not found (e.g., 404), or the amounts couldn't be parsed
+    // into minor units — fail closed rather than allowing checkout through.
     return { hasEnough: false, balance: 0, required: totalPrice + estimatedGas, remainingBalance: -(totalPrice + estimatedGas) };
   }
 }

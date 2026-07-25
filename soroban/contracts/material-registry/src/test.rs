@@ -461,7 +461,7 @@ fn updates_sale_terms_and_status_and_supports_quote_lookup() {
 
     // Approve the replacement asset before updating sale terms.
     // The upgrade-admin is the first creator; auth is mocked for the whole test.
-    client.set_asset_allowed(&creator, &tracked_asset, &AssetKind::Token, &true);
+    client.set_asset_allowed(&creator, &tracked_asset, &AssetKind::Token, &7u32, &true);
 
     client.update_sale_terms(&material_id, &next_quotes, &next_payout_shares);
     let sale_terms_events = env.events().all();
@@ -554,13 +554,15 @@ fn set_asset_allowed_stores_info_and_emits_event() {
     assert!(!client.is_asset_allowed(&xlm));
     assert!(client.get_asset_info(&xlm).is_none());
 
-    client.set_asset_allowed(&creator, &xlm, &AssetKind::Native, &true);
+    client.set_asset_allowed(&creator, &xlm, &AssetKind::Native, &7u32, &true);
     let asset_policy_events = env.events().all();
 
     assert!(client.is_asset_allowed(&xlm));
     let info = client.get_asset_info(&xlm).unwrap();
     assert_eq!(info.kind, AssetKind::Native);
     assert!(info.enabled);
+    assert_eq!(info.decimals, 7);
+    assert_eq!(info.version, 1);
 
     // Check event
     let events = asset_policy_events.events();
@@ -568,12 +570,20 @@ fn set_asset_allowed_stores_info_and_emits_event() {
     assert_eq!(
         last,
         &AssetPolicyUpdatedEvent {
-            asset: xlm,
+            asset: xlm.clone(),
             kind: AssetKind::Native,
             enabled: true,
+            decimals: 7,
+            version: 1,
         }
         .to_xdr(&env, &contract_id)
     );
+
+    // A second call for the same asset bumps the version.
+    client.set_asset_allowed(&creator, &xlm, &AssetKind::Native, &7u32, &false);
+    let updated = client.get_asset_info(&xlm).unwrap();
+    assert_eq!(updated.version, 2);
+    assert!(!updated.enabled);
 }
 
 #[test]
@@ -596,8 +606,8 @@ fn disabling_asset_blocks_quote_registration() {
     );
 
     // Allow USDC, then immediately disable it.
-    client.set_asset_allowed(&creator, &usdc, &AssetKind::Token, &true);
-    client.set_asset_allowed(&creator, &usdc, &AssetKind::Token, &false);
+    client.set_asset_allowed(&creator, &usdc, &AssetKind::Token, &7u32, &true);
+    client.set_asset_allowed(&creator, &usdc, &AssetKind::Token, &7u32, &false);
 
     // Attempting to register a second material quoting the disabled asset must fail.
     let bad_quotes = vec![
@@ -671,8 +681,66 @@ fn non_admin_cannot_set_asset_allowed() {
         &default_payout_shares(&env),
     );
 
-    let result = client.try_set_asset_allowed(&intruder, &asset, &AssetKind::Token, &true);
+    let result = client.try_set_asset_allowed(&intruder, &asset, &AssetKind::Token, &7u32, &true);
     assert_eq!(result, Err(Ok(RegistryError::NotAuthorized)));
+}
+
+#[test]
+fn rejects_asset_decimals_above_max() {
+    let env = Env::default();
+    let (_contract_id, client) = install_contract(&env);
+    env.mock_all_auths();
+
+    let creator = Address::generate(&env);
+    let asset = Address::generate(&env);
+
+    client.register_material(
+        &creator,
+        &metadata_uri(&env),
+        &bytes32(&env, 1),
+        &bytes32(&env, 2),
+        &default_quotes(&env),
+        &default_payout_shares(&env),
+    );
+
+    // MAX_ASSET_DECIMALS is 18 — one past that must be rejected outright
+    // rather than silently committing a policy record no off-chain
+    // consumer could meaningfully display.
+    let result = client.try_set_asset_allowed(&creator, &asset, &AssetKind::Token, &19u32, &true);
+    assert_eq!(result, Err(Ok(RegistryError::InvalidAssetDecimals)));
+    assert!(client.get_asset_info(&asset).is_none());
+
+    // The boundary value itself must succeed.
+    client.set_asset_allowed(&creator, &asset, &AssetKind::Token, &18u32, &true);
+    assert_eq!(client.get_asset_info(&asset).unwrap().decimals, 18);
+}
+
+#[test]
+fn asset_policy_version_increments_independently_per_asset() {
+    let env = Env::default();
+    let (_contract_id, client) = install_contract(&env);
+    env.mock_all_auths();
+
+    let creator = Address::generate(&env);
+    let asset_a = Address::generate(&env);
+    let asset_b = Address::generate(&env);
+
+    client.register_material(
+        &creator,
+        &metadata_uri(&env),
+        &bytes32(&env, 1),
+        &bytes32(&env, 2),
+        &default_quotes(&env),
+        &default_payout_shares(&env),
+    );
+
+    client.set_asset_allowed(&creator, &asset_a, &AssetKind::Token, &7u32, &true);
+    client.set_asset_allowed(&creator, &asset_a, &AssetKind::Token, &7u32, &true);
+    client.set_asset_allowed(&creator, &asset_a, &AssetKind::Token, &7u32, &true);
+    client.set_asset_allowed(&creator, &asset_b, &AssetKind::Token, &18u32, &true);
+
+    assert_eq!(client.get_asset_info(&asset_a).unwrap().version, 3);
+    assert_eq!(client.get_asset_info(&asset_b).unwrap().version, 1);
 }
 
 #[test]
@@ -754,7 +822,7 @@ fn sale_term_update_write_cost_drops_at_least_20_percent_vs_legacy_layout() {
     let next_payout_shares = replacement_payout_shares(&env);
     // Approve the replacement asset before updating sale terms — the
     // upgrade-admin is the first creator; auth is mocked for the whole test.
-    client.set_asset_allowed(&creator, &tracked_asset, &AssetKind::Token, &true);
+    client.set_asset_allowed(&creator, &tracked_asset, &AssetKind::Token, &7u32, &true);
 
     // Baseline: cost of rewriting the legacy single-entry record shape, as
     // the pre-#255 `update_sale_terms` implementation used to do on every
@@ -918,7 +986,7 @@ fn allowed_asset_ttl_renews_on_write() {
     );
 
     let asset = Address::generate(&env);
-    client.set_asset_allowed(&creator, &asset, &AssetKind::Token, &true);
+    client.set_asset_allowed(&creator, &asset, &AssetKind::Token, &7u32, &true);
 
     let asset_key = DataKey::AllowedAsset(asset.clone());
     let initial_ttl =
@@ -928,7 +996,7 @@ fn allowed_asset_ttl_renews_on_write() {
     env.ledger().with_mut(|li| li.sequence_number += 12_000);
 
     // Re-approving the same asset is a write, and renews its TTL.
-    client.set_asset_allowed(&creator, &asset, &AssetKind::Token, &true);
+    client.set_asset_allowed(&creator, &asset, &AssetKind::Token, &7u32, &true);
     let renewed_ttl =
         env.as_contract(&contract_id, || env.storage().persistent().get_ttl(&asset_key));
     assert_ttl_renewed_to_max(renewed_ttl);
@@ -966,6 +1034,7 @@ fn extend_materials_ttl_is_cursor_based_and_bounded() {
             &bootstrap_creator,
             &quotes.get_unchecked(index).asset,
             &AssetKind::Token,
+            &7u32,
             &true,
         );
     }
@@ -1032,8 +1101,8 @@ fn extend_asset_policy_ttl_is_cursor_based() {
 
     let asset_a = Address::generate(&env);
     let asset_b = Address::generate(&env);
-    client.set_asset_allowed(&creator, &asset_a, &AssetKind::Token, &true);
-    client.set_asset_allowed(&creator, &asset_b, &AssetKind::Token, &true);
+    client.set_asset_allowed(&creator, &asset_a, &AssetKind::Token, &7u32, &true);
+    client.set_asset_allowed(&creator, &asset_b, &AssetKind::Token, &7u32, &true);
 
     env.ledger().with_mut(|li| li.sequence_number += 12_000);
 
