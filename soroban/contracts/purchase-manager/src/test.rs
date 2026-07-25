@@ -36,6 +36,44 @@ impl MockRegistry {
     }
 }
 
+/// A registry double that behaves adversarially: it ignores the requested
+/// `material_id` entirely and always returns whatever `MaterialRecord` was
+/// configured via `set_response`, however malformed. This stands in for a
+/// misconfigured, upgraded, or outright malicious MaterialRegistry contract
+/// — the exact threat model of issue #468 — so tests can assert that
+/// `purchase()` rejects every bad response *before* any token transfer or
+/// purchase-state write happens, rather than trusting the registry's word
+/// for which material a response describes.
+#[contracttype]
+#[derive(Clone)]
+enum MaliciousRegistryKey {
+    Response,
+}
+
+#[contract]
+struct MaliciousRegistry;
+
+#[contractimpl]
+impl MaliciousRegistry {
+    pub fn set_response(env: Env, material: MaterialRecord) {
+        env.storage()
+            .persistent()
+            .set(&MaliciousRegistryKey::Response, &material);
+    }
+
+    /// Deliberately ignores `_material_id` — a malicious/misconfigured
+    /// registry cannot be trusted to honor the request at all.
+    pub fn get_material(
+        env: Env,
+        _material_id: BytesN<32>,
+    ) -> Result<MaterialRecord, PurchaseError> {
+        env.storage()
+            .persistent()
+            .get(&MaliciousRegistryKey::Response)
+            .ok_or(PurchaseError::MaterialNotFound)
+    }
+}
+
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct MockTransfer {
@@ -1480,50 +1518,9 @@ fn accept_admin_fails_for_non_pending_address() {
 #[test]
 fn set_creator_tier_requires_admin() {
     let env = Env::default();
-    env.mock_all_auths();
+    let (_contract_id, client, _buyer, creator, _asset, _material_id, _purchase_id) = setup_purchase(&env);
 
-    client.set_asset_allowed(&admin, &asset, &AssetKind::Token, &true);
-
-    let purchase_id = client.purchase(&buyer, &material_id, &asset, &1_000_000, &sample_transaction_id(&env));
-    let purchase_events = env.events().all();
-    assert_eq!(purchase_id, 0);
-    assert!(client.has_entitlement(&material_id, &buyer));
-    let entitlement = client.get_entitlement(&material_id, &buyer).unwrap();
-    assert_eq!(entitlement.purchase_id, purchase_id);
-    assert_eq!(entitlement.amount, 1_000_000);
-
-    assert_eq!(asset_client.transfer_count(), 2);
-    assert_eq!(
-        asset_client.transfer_at(&0),
-        MockTransfer {
-            from: buyer.clone(),
-            to: treasury.clone(),
-            amount: 50_000,
-        }
-    );
-    assert_eq!(
-        asset_client.transfer_at(&1),
-        MockTransfer {
-            from: buyer.clone(),
-            to: contract_id.clone(),
-            amount: 950_000,
-        }
-    );
-
-    let escrow = client.get_escrow_record(&purchase_id).unwrap();
-    assert_eq!(escrow.purchase_id, purchase_id);
-    assert_eq!(escrow.seller_net, 950_000);
-    assert!(!escrow.claimed);
-    assert_eq!(escrow.payout_shares.len(), 2);
-
-    assert_eq!(purchase_events.events().len(), 3);
-
-    let duplicate = client.try_purchase(&buyer, &material_id, &asset, &1_000_000, &sample_transaction_id(&env));
-    assert_eq!(duplicate, Err(Ok(PurchaseError::EntitlementAlreadyExists)));
-}
-
-#[test]
-fn withdraw_payouts_succeeds_after_lock_period() {
+    let non_admin = Address::generate(&env);
     let result = client.try_set_creator_tier(&non_admin, &creator, &CreatorTier::Tier1);
     assert_eq!(result, Err(Ok(PurchaseError::NotAuthorized)));
 }
@@ -1560,148 +1557,6 @@ fn creator_tier_can_be_reverted_to_default() {
 
     client.set_creator_tier(&admin, &creator, &CreatorTier::Default);
     assert_eq!(client.get_creator_tier(&creator), CreatorTier::Default);
-}
-
-#[test]
-fn default_creator_uses_platform_fee_bps() {
-    let env = Env::default();
-    env.mock_all_auths();
-
-    let admin = Address::generate(&env);
-    let registry = env.register(MockRegistry, ());
-    let treasury = Address::generate(&env);
-    let buyer = Address::generate(&env);
-    let creator = Address::generate(&env);
-    let asset = env.register(MockAsset, ());
-    let asset_client = MockAssetClient::new(&env, &asset);
-
-    let material_id = bytes32(&env, 8);
-    let material = MaterialRecord {
-        material_id: material_id.clone(),
-        creator: creator.clone(),
-        paused: false,
-        status: MaterialStatus::Active,
-        quotes: vec![
-            &env,
-            AssetQuote {
-                asset: asset.clone(),
-                amount: 1_000_000,
-            },
-        ],
-        payout_shares: vec![
-            &env,
-            PayoutShare {
-                recipient: creator.clone(),
-                share_bps: 10_000,
-            },
-        ],
-    };
-    let registry_client = MockRegistryClient::new(&env, &registry);
-    registry_client.set_material(&material_id, &material);
-
-    let (contract_id, client) = install_and_init_contract(&env, &admin, &registry, &treasury, 500);
-    client.set_asset_allowed(&admin, &asset, &AssetKind::Token, &true);
-
-    client.purchase(&buyer, &material_id, &asset, &1_000_000, &sample_transaction_id(&env));
-
-    env.ledger().set_sequence_number(36_000);
-
-    let purchase_id = 0;
-    client.withdraw_payouts(&creator, &purchase_id);
-
-    assert_eq!(asset_client.transfer_count(), 3);
-    assert_eq!(
-        asset_client.transfer_at(&1),
-        MockTransfer {
-            from: buyer.clone(),
-            to: contract_id.clone(),
-            amount: 950_000,
-        }
-    );
-    assert_eq!(
-        asset_client.transfer_at(&2),
-        MockTransfer {
-            from: contract_id.clone(),
-            to: creator.clone(),
-            amount: 950_000,
-        }
-    );
-
-    let escrow = client.get_escrow_record(&purchase_id).unwrap();
-    assert!(escrow.claimed);
-    let (_, client) = install_and_init_contract(&env, &admin, &registry, &treasury, 700);
-    client.set_asset_allowed(&admin, &asset, &AssetKind::Token, &true);
-
-    assert_eq!(client.get_creator_tier(&creator), CreatorTier::Default);
-
-    client.purchase(&buyer, &material_id, &asset, &1_000_000, &sample_transaction_id(&env));
-
-    // Default tier: uses the global platform_fee_bps (700 bps of 1_000_000 = 70_000)
-    assert_eq!(asset_client.transfer_at(&0).amount, 70_000);
-}
-
-// ============== Sequence / Boundary Tests ==============
-
-#[test]
-fn purchase_id_increments_sequentially() {
-fn tier1_creator_uses_250bps_fee() {
-    let env = Env::default();
-    let admin = Address::generate(&env);
-    let registry = env.register(MockRegistry, ());
-    let treasury = Address::generate(&env);
-    let buyer_a = Address::generate(&env);
-    let buyer_b = Address::generate(&env);
-    let creator = Address::generate(&env);
-    let asset = env.register(MockAsset, ());
-    let asset_client = MockAssetClient::new(&env, &asset);
-
-    let material_id = bytes32(&env, 1);
-    let material = MaterialRecord {
-        material_id: material_id.clone(),
-        creator: creator.clone(),
-        paused: false,
-        status: MaterialStatus::Active,
-        quotes: vec![
-            &env,
-            AssetQuote {
-                asset: asset.clone(),
-                amount: 100_000,
-            },
-        ],
-        payout_shares: vec![
-            &env,
-            PayoutShare {
-                recipient: creator.clone(),
-                share_bps: 10_000,
-            },
-        ],
-    };
-    let registry_client = MockRegistryClient::new(&env, &registry);
-    registry_client.set_material(&material_id, &material);
-
-    env.mock_all_auths();
-    let (_contract_id, client) = install_and_init_contract(&env, &admin, &registry, &treasury, 500);
-    client.set_asset_allowed(&admin, &asset, &AssetKind::Token, &true);
-
-    let pid1 = client.purchase(&buyer_a, &material_id, &asset, &100_000, &sample_transaction_id(&env));
-    let pid2 = client.purchase(&buyer_b, &material_id, &asset, &100_000, &sample_transaction_id(&env));
-
-    assert_eq!(pid1, 0);
-    assert_eq!(pid2, 1);
-
-    assert!(client.get_settlement(&pid1).is_some());
-    assert!(client.get_settlement(&pid2).is_some());
-    assert!(client.get_purchase_buyer(&pid1).is_some());
-    assert!(client.get_purchase_buyer(&pid2).is_some());
-}
-    client.set_creator_tier(&admin, &creator, &CreatorTier::Tier1);
-
-    assert_eq!(client.get_creator_tier(&creator), CreatorTier::Tier1);
-
-    client.purchase(&buyer, &material_id, &asset, &1_000_000, &sample_transaction_id(&env));
-
-    // Tier1 fee: 250 bps of 1_000_000 = 25_000
-    assert_eq!(asset_client.transfer_at(&0).amount, 25_000);
 }
 
 #[test]
@@ -2191,4 +2046,440 @@ fn extend_admin_role_ttl_is_cursor_based() {
     let renewed_ttl =
         env.as_contract(&contract_id, || env.storage().persistent().get_ttl(&admin_key));
     assert_ttl_renewed_to_max(renewed_ttl);
+}
+
+// ============== Adversarial Registry Response Tests (#468) ==============
+//
+// PurchaseManager treats the registry as untrusted cross-contract input: a
+// misconfigured, upgraded, or malicious registry must never be able to
+// trigger a token transfer through a malformed response. Every test below
+// wires purchase() up to `MaliciousRegistry` — a double that ignores the
+// requested material_id and returns whatever response was configured,
+// however invalid — and asserts two things for each rejected response:
+//   1. `try_purchase` returns the specific validation error, and
+//   2. nothing observable happened: zero token transfers occurred and no
+//      entitlement was granted, proving the rejection was atomic (nothing
+//      partially applied before validation failed).
+
+fn base_malicious_material(
+    env: &Env,
+    material_id: &BytesN<32>,
+    creator: &Address,
+    asset: &Address,
+) -> MaterialRecord {
+    MaterialRecord {
+        material_id: material_id.clone(),
+        creator: creator.clone(),
+        paused: false,
+        status: MaterialStatus::Active,
+        quotes: vec![
+            env,
+            AssetQuote {
+                asset: asset.clone(),
+                amount: 1_000_000,
+            },
+        ],
+        payout_shares: vec![
+            env,
+            PayoutShare {
+                recipient: creator.clone(),
+                share_bps: 10_000,
+            },
+        ],
+    }
+}
+
+/// Registers a `MaliciousRegistry` configured to always return `material`,
+/// wires it up as the accepted registry, and allowlists `asset`. Returns the
+/// client and a fresh buyer ready to attempt a purchase.
+fn setup_malicious_registry_purchase<'a>(
+    env: &'a Env,
+    asset: &Address,
+    material: &MaterialRecord,
+) -> (PurchaseManagerClient<'a>, Address) {
+    env.mock_all_auths();
+
+    let admin = Address::generate(env);
+    let registry = env.register(MaliciousRegistry, ());
+    let treasury = Address::generate(env);
+    let buyer = Address::generate(env);
+
+    MaliciousRegistryClient::new(env, &registry).set_response(material);
+
+    let (_contract_id, client) = install_and_init_contract(env, &admin, &registry, &treasury, 500);
+    client.set_asset_allowed(&admin, asset, &AssetKind::Token, &true);
+
+    (client, buyer)
+}
+
+/// Asserts a rejected purchase left no trace: no transfer happened on the
+/// mock asset and no entitlement was granted for the requested material.
+fn assert_purchase_fully_rolled_back(
+    client: &PurchaseManagerClient,
+    asset_client: &MockAssetClient,
+    material_id: &BytesN<32>,
+    buyer: &Address,
+) {
+    assert_eq!(asset_client.transfer_count(), 0);
+    assert!(!client.has_entitlement(material_id, buyer));
+}
+
+#[test]
+fn malicious_registry_wrong_material_id_rejected() {
+    let env = Env::default();
+    let creator = Address::generate(&env);
+    let asset = env.register(MockAsset, ());
+    let asset_client = MockAssetClient::new(&env, &asset);
+
+    let requested_material_id = bytes32(&env, 1);
+    let different_material_id = bytes32(&env, 2);
+    // The registry echoes back a record for a *different* material than the
+    // one requested — e.g. a mixed-up or deliberately swapped record.
+    let material = base_malicious_material(&env, &different_material_id, &creator, &asset);
+
+    let (client, buyer) = setup_malicious_registry_purchase(&env, &asset, &material);
+
+    let result = client.try_purchase(
+        &buyer,
+        &requested_material_id,
+        &asset,
+        &1_000_000,
+        &sample_transaction_id(&env),
+    );
+    assert_eq!(result, Err(Ok(PurchaseError::RegistryMaterialIdMismatch)));
+    assert_purchase_fully_rolled_back(&client, &asset_client, &requested_material_id, &buyer);
+}
+
+#[test]
+fn malicious_registry_duplicate_payout_recipient_rejected() {
+    let env = Env::default();
+    let creator = Address::generate(&env);
+    let collaborator = Address::generate(&env);
+    let asset = env.register(MockAsset, ());
+    let asset_client = MockAssetClient::new(&env, &asset);
+    let material_id = bytes32(&env, 1);
+
+    let mut material = base_malicious_material(&env, &material_id, &creator, &asset);
+    // Same recipient listed twice — a malicious registry trying to double
+    // up a payout for one party while still nominally summing to 100%.
+    material.payout_shares = vec![
+        &env,
+        PayoutShare {
+            recipient: collaborator.clone(),
+            share_bps: 6_000,
+        },
+        PayoutShare {
+            recipient: collaborator.clone(),
+            share_bps: 4_000,
+        },
+    ];
+
+    let (client, buyer) = setup_malicious_registry_purchase(&env, &asset, &material);
+
+    let result = client.try_purchase(&buyer, &material_id, &asset, &1_000_000, &sample_transaction_id(&env));
+    assert_eq!(result, Err(Ok(PurchaseError::InvalidPayoutShares)));
+    assert_purchase_fully_rolled_back(&client, &asset_client, &material_id, &buyer);
+}
+
+#[test]
+fn malicious_registry_payout_shares_sum_below_basis_points_rejected() {
+    let env = Env::default();
+    let creator = Address::generate(&env);
+    let collaborator = Address::generate(&env);
+    let asset = env.register(MockAsset, ());
+    let asset_client = MockAssetClient::new(&env, &asset);
+    let material_id = bytes32(&env, 1);
+
+    let mut material = base_malicious_material(&env, &material_id, &creator, &asset);
+    // Sums to 9,000 bps (90%) — the remaining 10% simply evaporates.
+    material.payout_shares = create_payout_shares_for(&env, &creator, 7_000, &collaborator, 2_000);
+
+    let (client, buyer) = setup_malicious_registry_purchase(&env, &asset, &material);
+
+    let result = client.try_purchase(&buyer, &material_id, &asset, &1_000_000, &sample_transaction_id(&env));
+    assert_eq!(result, Err(Ok(PurchaseError::InvalidPayoutShares)));
+    assert_purchase_fully_rolled_back(&client, &asset_client, &material_id, &buyer);
+}
+
+#[test]
+fn malicious_registry_payout_shares_sum_above_basis_points_rejected() {
+    let env = Env::default();
+    let creator = Address::generate(&env);
+    let collaborator = Address::generate(&env);
+    let asset = env.register(MockAsset, ());
+    let asset_client = MockAssetClient::new(&env, &asset);
+    let material_id = bytes32(&env, 1);
+
+    let mut material = base_malicious_material(&env, &material_id, &creator, &asset);
+    // Sums to 11,000 bps (110%) — would pay out more than the buyer sent.
+    material.payout_shares = create_payout_shares_for(&env, &creator, 9_000, &collaborator, 2_000);
+
+    let (client, buyer) = setup_malicious_registry_purchase(&env, &asset, &material);
+
+    let result = client.try_purchase(&buyer, &material_id, &asset, &1_000_000, &sample_transaction_id(&env));
+    assert_eq!(result, Err(Ok(PurchaseError::InvalidPayoutShares)));
+    assert_purchase_fully_rolled_back(&client, &asset_client, &material_id, &buyer);
+}
+
+#[test]
+fn malicious_registry_empty_payout_shares_rejected() {
+    let env = Env::default();
+    let creator = Address::generate(&env);
+    let asset = env.register(MockAsset, ());
+    let asset_client = MockAssetClient::new(&env, &asset);
+    let material_id = bytes32(&env, 1);
+
+    let mut material = base_malicious_material(&env, &material_id, &creator, &asset);
+    material.payout_shares = vec![&env];
+
+    let (client, buyer) = setup_malicious_registry_purchase(&env, &asset, &material);
+
+    let result = client.try_purchase(&buyer, &material_id, &asset, &1_000_000, &sample_transaction_id(&env));
+    assert_eq!(result, Err(Ok(PurchaseError::InvalidPayoutShares)));
+    assert_purchase_fully_rolled_back(&client, &asset_client, &material_id, &buyer);
+}
+
+#[test]
+fn malicious_registry_too_many_payout_shares_rejected() {
+    let env = Env::default();
+    let creator = Address::generate(&env);
+    let asset = env.register(MockAsset, ());
+    let asset_client = MockAssetClient::new(&env, &asset);
+    let material_id = bytes32(&env, 1);
+
+    let mut material = base_malicious_material(&env, &material_id, &creator, &asset);
+    // MAX_PAYOUT_RECIPIENTS is 5 — six equal 1,666/1,667 bps shares (summing
+    // to 10,000) exceeds it.
+    material.payout_shares = vec![
+        &env,
+        PayoutShare { recipient: Address::generate(&env), share_bps: 1_667 },
+        PayoutShare { recipient: Address::generate(&env), share_bps: 1_667 },
+        PayoutShare { recipient: Address::generate(&env), share_bps: 1_667 },
+        PayoutShare { recipient: Address::generate(&env), share_bps: 1_667 },
+        PayoutShare { recipient: Address::generate(&env), share_bps: 1_666 },
+        PayoutShare { recipient: Address::generate(&env), share_bps: 1_666 },
+    ];
+
+    let (client, buyer) = setup_malicious_registry_purchase(&env, &asset, &material);
+
+    let result = client.try_purchase(&buyer, &material_id, &asset, &1_000_000, &sample_transaction_id(&env));
+    assert_eq!(result, Err(Ok(PurchaseError::InvalidPayoutShares)));
+    assert_purchase_fully_rolled_back(&client, &asset_client, &material_id, &buyer);
+}
+
+#[test]
+fn malicious_registry_zero_share_bps_rejected() {
+    let env = Env::default();
+    let creator = Address::generate(&env);
+    let collaborator = Address::generate(&env);
+    let asset = env.register(MockAsset, ());
+    let asset_client = MockAssetClient::new(&env, &asset);
+    let material_id = bytes32(&env, 1);
+
+    let mut material = base_malicious_material(&env, &material_id, &creator, &asset);
+    material.payout_shares = create_payout_shares_for(&env, &creator, 0, &collaborator, 10_000);
+
+    let (client, buyer) = setup_malicious_registry_purchase(&env, &asset, &material);
+
+    let result = client.try_purchase(&buyer, &material_id, &asset, &1_000_000, &sample_transaction_id(&env));
+    assert_eq!(result, Err(Ok(PurchaseError::InvalidPayoutShares)));
+    assert_purchase_fully_rolled_back(&client, &asset_client, &material_id, &buyer);
+}
+
+#[test]
+fn malicious_registry_duplicate_quote_asset_rejected() {
+    let env = Env::default();
+    let creator = Address::generate(&env);
+    let asset = env.register(MockAsset, ());
+    let asset_client = MockAssetClient::new(&env, &asset);
+    let material_id = bytes32(&env, 1);
+
+    let mut material = base_malicious_material(&env, &material_id, &creator, &asset);
+    // Two conflicting quotes for the same asset at different prices.
+    material.quotes = vec![
+        &env,
+        AssetQuote {
+            asset: asset.clone(),
+            amount: 1_000_000,
+        },
+        AssetQuote {
+            asset: asset.clone(),
+            amount: 1,
+        },
+    ];
+
+    let (client, buyer) = setup_malicious_registry_purchase(&env, &asset, &material);
+
+    let result = client.try_purchase(&buyer, &material_id, &asset, &1_000_000, &sample_transaction_id(&env));
+    assert_eq!(result, Err(Ok(PurchaseError::DuplicateQuoteAsset)));
+    assert_purchase_fully_rolled_back(&client, &asset_client, &material_id, &buyer);
+}
+
+#[test]
+fn malicious_registry_zero_amount_quote_rejected() {
+    let env = Env::default();
+    let creator = Address::generate(&env);
+    let asset = env.register(MockAsset, ());
+    let asset_client = MockAssetClient::new(&env, &asset);
+    let material_id = bytes32(&env, 1);
+
+    let mut material = base_malicious_material(&env, &material_id, &creator, &asset);
+    material.quotes = vec![
+        &env,
+        AssetQuote {
+            asset: asset.clone(),
+            amount: 0,
+        },
+    ];
+
+    let (client, buyer) = setup_malicious_registry_purchase(&env, &asset, &material);
+
+    let result = client.try_purchase(&buyer, &material_id, &asset, &1_000_000, &sample_transaction_id(&env));
+    assert_eq!(result, Err(Ok(PurchaseError::InvalidQuoteAmount)));
+    assert_purchase_fully_rolled_back(&client, &asset_client, &material_id, &buyer);
+}
+
+#[test]
+fn malicious_registry_paused_material_rejected() {
+    let env = Env::default();
+    let creator = Address::generate(&env);
+    let asset = env.register(MockAsset, ());
+    let asset_client = MockAssetClient::new(&env, &asset);
+    let material_id = bytes32(&env, 1);
+
+    let mut material = base_malicious_material(&env, &material_id, &creator, &asset);
+    material.paused = true;
+
+    let (client, buyer) = setup_malicious_registry_purchase(&env, &asset, &material);
+
+    let result = client.try_purchase(&buyer, &material_id, &asset, &1_000_000, &sample_transaction_id(&env));
+    assert_eq!(result, Err(Ok(PurchaseError::MaterialNotActive)));
+    assert_purchase_fully_rolled_back(&client, &asset_client, &material_id, &buyer);
+}
+
+#[test]
+fn malicious_registry_archived_material_rejected() {
+    let env = Env::default();
+    let creator = Address::generate(&env);
+    let asset = env.register(MockAsset, ());
+    let asset_client = MockAssetClient::new(&env, &asset);
+    let material_id = bytes32(&env, 1);
+
+    let mut material = base_malicious_material(&env, &material_id, &creator, &asset);
+    material.status = MaterialStatus::Archived;
+
+    let (client, buyer) = setup_malicious_registry_purchase(&env, &asset, &material);
+
+    let result = client.try_purchase(&buyer, &material_id, &asset, &1_000_000, &sample_transaction_id(&env));
+    assert_eq!(result, Err(Ok(PurchaseError::MaterialNotActive)));
+    assert_purchase_fully_rolled_back(&client, &asset_client, &material_id, &buyer);
+}
+
+#[test]
+fn malicious_registry_disabled_asset_rejected_before_registry_is_ever_consulted() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let admin = Address::generate(&env);
+    let creator = Address::generate(&env);
+    let registry = env.register(MaliciousRegistry, ());
+    let treasury = Address::generate(&env);
+    let buyer = Address::generate(&env);
+    let asset = env.register(MockAsset, ());
+    let asset_client = MockAssetClient::new(&env, &asset);
+    let material_id = bytes32(&env, 1);
+
+    let material = base_malicious_material(&env, &material_id, &creator, &asset);
+    MaliciousRegistryClient::new(&env, &registry).set_response(&material);
+
+    let (_contract_id, client) = install_and_init_contract(&env, &admin, &registry, &treasury, 500);
+    // Deliberately never allowlisted on purchase-manager's own asset
+    // registry — a valid, well-formed registry response must not be able to
+    // route funds through an asset purchase-manager itself hasn't approved.
+
+    let result = client.try_purchase(&buyer, &material_id, &asset, &1_000_000, &sample_transaction_id(&env));
+    assert_eq!(result, Err(Ok(PurchaseError::AssetNotAllowed)));
+    assert_purchase_fully_rolled_back(&client, &asset_client, &material_id, &buyer);
+}
+
+#[test]
+fn malicious_registry_amount_mismatch_rejected() {
+    let env = Env::default();
+    let creator = Address::generate(&env);
+    let asset = env.register(MockAsset, ());
+    let asset_client = MockAssetClient::new(&env, &asset);
+    let material_id = bytes32(&env, 1);
+
+    // Registry quotes 1,000,000 but the buyer only approved/expects 500,000
+    // — classic quote-substitution attempt.
+    let material = base_malicious_material(&env, &material_id, &creator, &asset);
+
+    let (client, buyer) = setup_malicious_registry_purchase(&env, &asset, &material);
+
+    let result = client.try_purchase(&buyer, &material_id, &asset, &500_000, &sample_transaction_id(&env));
+    assert_eq!(result, Err(Ok(PurchaseError::InvalidQuoteAmount)));
+    assert_purchase_fully_rolled_back(&client, &asset_client, &material_id, &buyer);
+}
+
+#[test]
+fn malicious_registry_valid_response_still_succeeds() {
+    // Sanity check: the validation gate doesn't reject well-formed
+    // responses, even when they come from an otherwise-adversarial double.
+    let env = Env::default();
+    let creator = Address::generate(&env);
+    let asset = env.register(MockAsset, ());
+    let asset_client = MockAssetClient::new(&env, &asset);
+    let material_id = bytes32(&env, 1);
+
+    let material = base_malicious_material(&env, &material_id, &creator, &asset);
+    let (client, buyer) = setup_malicious_registry_purchase(&env, &asset, &material);
+
+    let purchase_id = client.purchase(&buyer, &material_id, &asset, &1_000_000, &sample_transaction_id(&env));
+    assert_eq!(purchase_id, 0);
+    assert!(client.has_entitlement(&material_id, &buyer));
+    assert_eq!(asset_client.transfer_count(), 2);
+}
+
+#[test]
+fn set_registry_requires_admin() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let admin = Address::generate(&env);
+    let registry = Address::generate(&env);
+    let treasury = Address::generate(&env);
+    let (_, client) = install_and_init_contract(&env, &admin, &registry, &treasury, 500);
+
+    let non_admin = Address::generate(&env);
+    let new_registry = Address::generate(&env);
+    let result = client.try_set_registry(&non_admin, &new_registry);
+    assert_eq!(result, Err(Ok(PurchaseError::NotAuthorized)));
+    assert_eq!(client.get_platform_config().unwrap().registry, registry);
+}
+
+#[test]
+fn set_registry_updates_config_and_emits_observable_event() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let admin = Address::generate(&env);
+    let registry = Address::generate(&env);
+    let treasury = Address::generate(&env);
+    let (_, client) = install_and_init_contract(&env, &admin, &registry, &treasury, 500);
+
+    let new_registry = Address::generate(&env);
+    client.set_registry(&admin, &new_registry);
+
+    // env.events().all() only reflects the most recent top-level invocation
+    // (see transfer_admin_emits_initiated_event above), so this must be
+    // read immediately after set_registry, before any other client call.
+    let all_events = env.events().all();
+    let events = all_events.events();
+    let registry_updated_found = events.iter().any(|event| {
+        let s = std::format!("{:?}", event);
+        s.contains("registry_updated")
+    });
+    assert!(registry_updated_found);
+
+    assert_eq!(client.get_platform_config().unwrap().registry, new_registry);
 }

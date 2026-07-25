@@ -206,7 +206,6 @@ enum DataKey {
     Settlement(u64),
     Dispute(u64),
     PurchaseBuyer(u64),
-    PendingAdmin,
     CreatorTier(Address),
     /// Maintenance index (#464): sequential slot -> (purchase_id,
     /// material_id, buyer), populated at purchase time so
@@ -246,6 +245,8 @@ pub enum PurchaseError {
     InvalidQuoteAmount = 13,
     AssetNotAcceptedForMaterial = 14,
     EntitlementAlreadyExists = 15,
+    /// The registry response listed the same quote asset more than once.
+    DuplicateQuoteAsset = 16,
 
     // Payout errors
     PayoutTransferFailed = 20,
@@ -254,6 +255,11 @@ pub enum PurchaseError {
     // Registry errors
     RegistryCallFailed = 30,
     MaterialNotFound = 31,
+    /// The registry's response echoed back a `material_id` that doesn't
+    /// match the one requested — a misconfigured, upgraded, or malicious
+    /// registry must never be trusted to self-report which material a
+    /// response is for.
+    RegistryMaterialIdMismatch = 32,
 
     // Admin errors
     NotAuthorized = 40,
@@ -331,6 +337,19 @@ pub struct PlatformConfigUpdatedEvent {
     pub treasury: Address,
     pub platform_fee_bps: u32,
     pub paused: bool,
+}
+
+/// Event: admin.registry_updated — the accepted MaterialRegistry address is
+/// a governed, single-admin-controlled pin. Every replacement must be both
+/// authenticated (`auth::require_admin`) and observable, so off-chain
+/// monitoring can flag an unexpected or unauthorized registry swap.
+#[contractevent(topics = ["admin", "registry_updated"], data_format = "vec")]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RegistryUpdatedEvent {
+    #[topic]
+    pub admin: Address,
+    pub previous_registry: Address,
+    pub new_registry: Address,
 }
 
 /// Event: escrow.created
@@ -584,14 +603,20 @@ impl PurchaseManager {
             return Err(PurchaseError::EntitlementAlreadyExists);
         }
 
+        // The registry is untrusted input: a misconfigured, upgraded, or
+        // malicious registry contract must not be able to reach a token
+        // transfer through a malformed response. `validate_registry_material`
+        // checks the complete response — material id, status, quote
+        // structure, and payout-share economics — before anything else in
+        // this function runs, so every rejection here happens strictly
+        // before any transfer or storage write (and Soroban rolls back the
+        // whole invocation on an `Err` return, so the failure is atomic).
         let material: MaterialRecord = config
             .registry
             .get_material(&env, &material_id)
             .map_err(|_| PurchaseError::MaterialNotFound)?;
 
-        if material.status != MaterialStatus::Active || material.paused {
-            return Err(PurchaseError::MaterialNotActive);
-        }
+        validate_registry_material(&material, &material_id)?;
 
         let quote = find_quote(&material.quotes, &asset)
             .ok_or(PurchaseError::AssetNotAcceptedForMaterial)?;
@@ -603,7 +628,8 @@ impl PurchaseManager {
             return Err(PurchaseError::InvalidQuoteAmount);
         }
 
-        validate_payout_shares(&material.payout_shares)?;
+        // Payout shares were already validated as part of the complete
+        // registry-response check above (`validate_registry_material`).
 
         let gross = quote.amount;
         let effective_fee_bps =
@@ -1386,14 +1412,25 @@ impl PurchaseManager {
         Ok(())
     }
 
-    /// Update registry address (admin only, for migrations)
+    /// Update the accepted MaterialRegistry address (admin only, for
+    /// migrations). Authenticated via `auth::require_admin` and observable
+    /// via `RegistryUpdatedEvent`, so a registry replacement can never
+    /// happen silently or without an authorized admin's signature.
     pub fn set_registry(env: Env, admin: Address, registry: Address) -> Result<(), PurchaseError> {
         auth::require_admin(&env, &admin)?;
 
         let mut config = get_platform_config(&env)?;
-        config.registry = registry;
+        let previous_registry = config.registry.clone();
+        config.registry = registry.clone();
 
         put_platform_config(&env, &config);
+
+        RegistryUpdatedEvent {
+            admin,
+            previous_registry,
+            new_registry: registry,
+        }
+        .publish(&env);
 
         Ok(())
     }
@@ -1875,6 +1912,71 @@ fn validate_payout_shares(payout_shares: &Vec<PayoutShare>) -> Result<(), Purcha
     if total_share_bps != BASIS_POINTS {
         return Err(PurchaseError::InvalidPayoutShares);
     }
+
+    Ok(())
+}
+
+/// Every quote asset must appear at most once, and every quoted amount must
+/// be positive. A registry that returns two conflicting quotes for the same
+/// asset (or a non-positive amount) is returning a malformed response.
+fn validate_quotes(quotes: &Vec<AssetQuote>) -> Result<(), PurchaseError> {
+    let len = quotes.len();
+    let mut index = 0;
+    while index < len {
+        let quote = quotes.get_unchecked(index);
+        if quote.amount <= 0 {
+            return Err(PurchaseError::InvalidQuoteAmount);
+        }
+
+        let mut other = index + 1;
+        while other < len {
+            if quote.asset == quotes.get_unchecked(other).asset {
+                return Err(PurchaseError::DuplicateQuoteAsset);
+            }
+            other += 1;
+        }
+
+        index += 1;
+    }
+
+    Ok(())
+}
+
+/// The single validation gate every `MaterialRecord` returned by the
+/// registry must pass before `purchase()` does anything else with it. The
+/// registry is cross-contract, untrusted input — it may be misconfigured,
+/// upgraded to different logic, or outright malicious — so this function
+/// re-derives every economic invariant purchase-manager relies on instead
+/// of trusting the response at face value:
+///
+///   - the response is for the material that was actually requested
+///     (`material_id` echoed back must match, guarding against a registry
+///     that mixes up or deliberately swaps records);
+///   - the material is currently sellable (`Active`, not paused);
+///   - the quote list has no duplicate/invalid entries; and
+///   - the payout shares are non-empty, bounded, free of duplicate
+///     recipients, and sum to exactly `BASIS_POINTS` (100%).
+///
+/// Called before any token transfer or purchase-state write in `purchase()`,
+/// so a validation failure here — via the `?` operator returning `Err` —
+/// aborts the whole invocation atomically: Soroban rolls back every storage
+/// change made earlier in the same call when a public entrypoint returns an
+/// error, so no partial escrow/entitlement state and no transfer can ever
+/// result from a rejected response.
+fn validate_registry_material(
+    material: &MaterialRecord,
+    expected_material_id: &BytesN<32>,
+) -> Result<(), PurchaseError> {
+    if material.material_id != *expected_material_id {
+        return Err(PurchaseError::RegistryMaterialIdMismatch);
+    }
+
+    if material.status != MaterialStatus::Active || material.paused {
+        return Err(PurchaseError::MaterialNotActive);
+    }
+
+    validate_quotes(&material.quotes)?;
+    validate_payout_shares(&material.payout_shares)?;
 
     Ok(())
 }
